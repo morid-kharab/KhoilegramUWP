@@ -224,6 +224,14 @@ jobs:
             }
           }
 
+          # Remove WinUI 2.2+ UniformGridLayout.MaximumRowsOrColumns assignments in InlineBotResultsView.xaml.cs
+          $ibCs = "src\Khoilegram\Controls\InlineBotResultsView.xaml.cs"
+          if (Test-Path $ibCs) {
+            $raw = Get-Content $ibCs -Raw
+            $upd = [regex]::Replace($raw, '(?m)^[ \t]*[^\r\n]*\.MaximumRowsOrColumns\s*=\s*[^;]+;', '            { }')
+            Set-Content $ibCs $upd -Encoding UTF8 -NoNewline
+          }
+
           # Remove 15063-only TiledBrush (XamlCompositionBrushBase) dependency & replace callers with ImageBrush/null
           $tiledCs = @'
           using System;
@@ -309,10 +317,28 @@ jobs:
             Set-Content $extCs $upd -Encoding UTF8 -NoNewline
           }
 
+          # Redirect x:Load-generated UnloadObject() calls to 14393-safe Visibility.Collapsed helper
+          Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.cs" | ForEach-Object {
+            $raw = Get-Content $_.FullName -Raw
+            if ($raw -match '\bUnloadObject\s*\(') {
+              $upd = [regex]::Replace($raw, '(?:\bthis\.)?\bUnloadObject\s*\(', 'Khoilegram.Compat1607.UnloadObject(')
+              Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
+            }
+          }
+
           $winuiStub = @'
           namespace Microsoft.UI.Xaml.Controls {
               public enum TeachingTipPlacementMode {
                   Auto, Top, Bottom, Left, Right, TopRight, TopLeft, BottomRight, BottomLeft, LeftTop, LeftBottom, RightTop, RightBottom, Center
+              }
+          }
+          namespace Khoilegram {
+              public static class Compat1607 {
+                  public static void UnloadObject(object obj) {
+                      if (obj is Windows.UI.Xaml.UIElement el) {
+                          el.Visibility = Windows.UI.Xaml.Visibility.Collapsed;
+                      }
+                  }
               }
           }
           '@
