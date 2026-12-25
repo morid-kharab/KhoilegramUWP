@@ -117,6 +117,17 @@ jobs:
           $toolset = "$env:TARGET_TOOLSET"
           $strip = "${{ inputs.strip_bloat }}" -eq "true"
 
+          # Dump Constants csproj rules + background task files for verification
+          $diag = @("=== Constants in Khoilegram.csproj ===")
+          $diag += (Select-String -Path "src\Khoilegram\Khoilegram.csproj" -Pattern "Constants").Line
+          foreach ($bf in @("src\Khoilegram\Common\Toast.cs", "src\Khoilegram\Common\BackgroundSync.cs")) {
+            if (Test-Path $bf) {
+              $diag += "=== $bf ==="
+              $diag += Get-Content $bf
+            }
+          }
+          $diag | Set-Content out\bg-and-constants.txt -Encoding UTF8
+
           # Optional: write Constants.Secret.cs if GitHub Secrets are configured
           if ($env:TG_API_ID -and $env:TG_API_HASH) {
             $secretCs = @"
@@ -177,7 +188,6 @@ jobs:
             $raw = Get-Content $_.FullName -Raw
             $upd = $raw
 
-            # 1. Resolve IsApiContractPresent / IsApiContractNotPresent namespaces
             $nsMatches = [regex]::Matches($upd, 'xmlns:([A-Za-z0-9_]+)="[^"]*\?(IsApiContractPresent|IsApiContractNotPresent)\([^,]+,\s*(\d+)\)"')
             foreach ($m in $nsMatches) {
               $prefix = $m.Groups[1].Value
@@ -185,23 +195,19 @@ jobs:
               $ver = [int]$m.Groups[3].Value
               $isTrueOn14393 = ($kind -eq 'IsApiContractPresent' -and $ver -le 3) -or ($kind -eq 'IsApiContractNotPresent' -and $ver -ge 4)
 
-              # Remove the xmlns declaration
               $upd = $upd -replace ('\s*' + [regex]::Escape($m.Value)), ''
 
               if ($isTrueOn14393) {
-                # Unwrap prefix:Element -> Element and prefix:Attr -> Attr
                 $upd = $upd -replace "<$([regex]::Escape($prefix)):([A-Za-z0-9_\.]+)", '<$1'
                 $upd = $upd -replace "</$([regex]::Escape($prefix)):([A-Za-z0-9_\.]+)>", '</$1>'
                 $upd = $upd -replace "\b$([regex]::Escape($prefix)):([A-Za-z0-9_\.]+)=", '$1='
               } else {
-                # Remove self-closing elements, paired elements, and attributes for this prefix
                 $upd = [regex]::Replace($upd, "<$([regex]::Escape($prefix)):[A-Za-z0-9_\.]+\b[^>]*/>", '')
                 $upd = [regex]::Replace($upd, "(?s)<$([regex]::Escape($prefix)):([A-Za-z0-9_\.]+)\b[^>]*>.*?</$([regex]::Escape($prefix)):\1>", '')
                 $upd = [regex]::Replace($upd, "\s+$([regex]::Escape($prefix)):[A-Za-z0-9_\.]+=`"[^`"]*`"", '')
               }
             }
 
-            # 2. Strip x:Load="..." attributes (unsupported on 14393)
             $upd = [regex]::Replace($upd, '\s+x:Load="[^"]*"', '')
 
             if ($upd -ne $raw) {
@@ -265,8 +271,8 @@ jobs:
           $clviCs = "src\Khoilegram\Controls\Chats\ChatListViewItem.cs"
           if (Test-Path $clviCs) {
             $raw = Get-Content $clviCs -Raw
-            $upd = [regex]::Replace($raw, '(?s)var mask = compositor\.CreateMaskBrush\(\);.*?_replyIndicator\.Brush = mask;', '_replyIndicator = compositor.CreateSpriteVisual();`r`n                _replyIndicator.Brush = compositor.CreateColorBrush(new UISettings().GetColorValue(UIColorType.Accent));')
-            $upd = $upd -replace '_replyIndicator = compositor\.CreateSpriteVisual\(\);\s*_replyIndicator = compositor\.CreateSpriteVisual\(\);', '_replyIndicator = compositor.CreateSpriteVisual();'
+            $clviRepl = "_replyIndicator = compositor.CreateSpriteVisual();`r`n                _replyIndicator.Brush = compositor.CreateColorBrush(new UISettings().GetColorValue(UIColorType.Accent));"
+            $upd = [regex]::Replace($raw, '(?s)var mask = compositor\.CreateMaskBrush\(\);.*?_replyIndicator\.Brush = mask;', $clviRepl)
             Set-Content $clviCs $upd -Encoding UTF8 -NoNewline
           }
 
