@@ -1,0 +1,203 @@
+name: Build Khoilegram 1607 Lite
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Target architecture (ARM for Lumia 920, x64 for PC test)"
+        type: choice
+        default: "ARM"
+        options:
+          - ARM
+          - x64
+      min_version:
+        description: "TargetPlatformMinVersion (10.0.14393.0 for 1607)"
+        type: string
+        default: "10.0.14393.0"
+      strip_bloat:
+        description: "Strip background notification tasks and AppCenter telemetry"
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Detect installed Windows 10 SDK
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $sdkBase = "${env:ProgramFiles(x86)}\Windows Kits\10\Extension SDKs\WindowsMobile"
+          $installed = @()
+          if (Test-Path $sdkBase) {
+            $installed = Get-ChildItem $sdkBase -Directory | Select-Object -ExpandProperty Name | Sort-Object
+          }
+          "Installed WindowsMobile Extension SDKs: $($installed -join ', ')" | Tee-Object out\env-info.txt
+          if ($installed -contains "10.0.18362.0") {
+            $sdk = "10.0.18362.0"
+          } elseif ($installed -contains "10.0.19041.0") {
+            $sdk = "10.0.19041.0"
+          } elseif ($installed.Count -gt 0) {
+            $sdk = $installed[-1]
+          } else {
+            $sdk = "10.0.19041.0"
+          }
+          "TARGET_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Selected TargetPlatformVersion: $sdk"
+
+      - name: Download prebuilt TDLib 1.8.66 (ARM) and scan 14393 imports
+        if: ${{ inputs.platform == 'ARM' }}
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod "https://api.github.com/repos/ZuneTracks/UnigramMobileUWP/releases/tags/tdlib-1.8.66-uwp-arm-1"
+          $asset = $rel.assets | Where-Object { $_.name -match '\.zip$' } | Select-Object -First 1
+          if (-not $asset) { throw "Could not find zip asset in tdlib-1.8.66-uwp-arm-1 release." }
+
+          $zipPath = Join-Path $env:RUNNER_TEMP $asset.name
+          $extractDir = Join-Path $env:RUNNER_TEMP "tdlib-arm"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $winmd = Get-ChildItem $extractDir -Recurse -Filter "Telegram.Td.winmd" | Select-Object -First 1
+          if (-not $winmd) { throw "Telegram.Td.winmd not found after extraction." }
+          $tdlibRoot = $winmd.DirectoryName
+          "TDLIB_ROOT=$tdlibRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "TDLIB_ROOT=$tdlibRoot"
+          Get-ChildItem $tdlibRoot | Select-Object Name, Length | Out-File out\tdlib-files.txt
+
+          $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\2022" -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          if ($dumpbin) {
+            $report = @()
+            Get-ChildItem $tdlibRoot -Filter "*.dll" | ForEach-Object {
+              $report += "=== $($_.Name) ==="
+              $report += (& $dumpbin.FullName /imports $_.FullName | Select-String -Pattern "api-ms-win-|KERNEL32|ucrtbase|VCRUNTIME|SetThreadDescription|RoGet|CreateFile2|GetSystemTime").Line
+            }
+            $report | Set-Content out\tdlib-14393-imports.txt -Encoding UTF8
+          }
+
+      - name: Patch projects for 1607, strip bloat, and audit APIs
+        shell: pwsh
+        run: |
+          $minVer = "${{ inputs.min_version }}"
+          $targetSdk = "$env:TARGET_SDK"
+          $strip = "${{ inputs.strip_bloat }}" -eq "true"
+
+          # Dump RequireTdlibCredentialsForPackage so we know exact credential hook
+          $csprojRaw = Get-Content "src\Khoilegram\Khoilegram.csproj" -Raw
+          if ($csprojRaw -match '(?s)<Target Name="RequireTdlibCredentialsForPackage".*?</Target>') {
+            $Matches[0] | Set-Content out\credentials-target.txt -Encoding UTF8
+          }
+
+          # Retarget MinVersion and installed TargetPlatformVersion across all projects
+          Get-ChildItem . -Recurse -Include *.csproj, *.vcxproj, *.props | ForEach-Object {
+            $raw = Get-Content $_.FullName -Raw
+            $upd = $raw -replace '<TargetPlatformMinVersion>[^<]+</TargetPlatformMinVersion>', "<TargetPlatformMinVersion>$minVer</TargetPlatformMinVersion>"
+            $upd = $upd -replace '<TargetPlatformVersion>[^<]+</TargetPlatformVersion>', "<TargetPlatformVersion>$targetSdk</TargetPlatformVersion>"
+            if ($upd -ne $raw) {
+              Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
+            }
+          }
+
+          # Patch Package.appxmanifest MinVersion and strip background notification tasks
+          Get-ChildItem . -Recurse -Filter "Package.appxmanifest" | ForEach-Object {
+            [xml]$xml = Get-Content $_.FullName -Raw
+            foreach ($tdf in $xml.SelectNodes("//*[local-name()='TargetDeviceFamily']")) {
+              $tdf.SetAttribute("MinVersion", $minVer)
+              $tdf.SetAttribute("MaxVersionTested", $targetSdk)
+            }
+            if ($strip) {
+              $bg = $xml.SelectNodes("//*[local-name()='Extension' and (@Category='windows.backgroundTasks' or @Category='windows.preInstalledConfigTask' or @Category='windows.updateTask')]")
+              foreach ($n in $bg) { [void]$n.ParentNode.RemoveChild($n) }
+            }
+            $xml.Save($_.FullName)
+          }
+
+          # Strip Khoilegram.Native.Tasks and dead AppCenter packages
+          if ($strip) {
+            $csprojPath = "src\Khoilegram\Khoilegram.csproj"
+            [xml]$csproj = Get-Content $csprojPath -Raw
+            $ns = New-Object System.Xml.XmlNamespaceManager($csproj.NameTable)
+            $ns.AddNamespace("msb", $csproj.DocumentElement.NamespaceURI)
+            foreach ($node in $csproj.SelectNodes("//msb:ProjectReference[contains(@Include,'Khoilegram.Native.Tasks')] | //msb:PackageReference[starts-with(@Include,'Microsoft.AppCenter')]", $ns)) {
+              [void]$node.ParentNode.RemoveChild($node)
+            }
+            $csproj.Save((Resolve-Path $csprojPath))
+          }
+
+          # Audit WinUI 2 controls, AppCenter calls, Push/Task hooks, and 15063+ XAML/WinRT APIs
+          $patterns = @(
+            'Microsoft\.UI\.Xaml', 'muxc:', 'AppCenter', 'Crashes\.', 'Analytics\.',
+            'LoadedImageSurface', 'AcrylicBrush', 'RevealBrush', 'CreateHostBackdropBrush',
+            'HighContrastAdjustment', 'AllowFocusOnInteraction', 'XYFocus',
+            'PushNotificationChannelManager', 'BackgroundTaskBuilder', 'NotificationTask'
+          )
+          $regex = ($patterns -join '|')
+          Get-ChildItem "src\Khoilegram" -Recurse -Include *.cs, *.xaml |
+            Select-String -Pattern $regex |
+            ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" } |
+            Set-Content out\khoilegram-1607-audit.txt -Encoding UTF8
+
+      - name: Generate self-signed sideload certificate
+        shell: pwsh
+        run: |
+          [xml]$manifest = Get-Content "src\Khoilegram\Package.appxmanifest" -Raw
+          $publisher = $manifest.Package.Identity.Publisher
+          Write-Host "Manifest Publisher: $publisher"
+          $cert = New-SelfSignedCertificate -Type Custom -Subject $publisher -KeyUsage DigitalSignature -FriendlyName "Khoilegram1607" -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          $pwd = ConvertTo-SecureString -String "khoilegram" -Force -AsPlainText
+          $pfxPath = Join-Path (Resolve-Path out) "Khoilegram1607.pfx"
+          $cerPath = Join-Path (Resolve-Path out) "Khoilegram1607.cer"
+          Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pwd | Out-Null
+          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+          "CERT_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build Khoilegram (capture 1607 errors or produce APPX)
+        shell: pwsh
+        run: |
+          $args = @(
+            "src\Khoilegram\Khoilegram.csproj",
+            "/t:Restore,Build",
+            "/p:Configuration=Release",
+            "/p:Platform=${{ inputs.platform }}",
+            "/p:UseModernTdlib=true",
+            "/p:UseModernTgCalls=false",
+            "/p:AppxBundle=Never",
+            "/p:UapAppxPackageBuildMode=SideloadOnly",
+            "/p:AppxPackageSigningEnabled=true",
+            "/p:PackageCertificateKeyFile=$env:CERT_PFX",
+            "/p:PackageCertificatePassword=khoilegram",
+            "/flp1:logfile=out\build-errors.log;errorsonly",
+            "/flp2:logfile=out\build-full.log;verbosity=minimal"
+          )
+          if ("${{ inputs.platform }}" -eq "ARM") {
+            $args += "/p:ModernTdlibPrebuilt=true"
+            $args += "/p:ModernTdlibRoot=$env:TDLIB_ROOT"
+          }
+          & msbuild @args
+          $code = $LASTEXITCODE
+          "MSBuild Exit Code: $code" | Tee-Object -Append out\env-info.txt
+          if ($code -ne 0) {
+            Write-Warning "Build failed with exit code $code (expected on first 1607 pass). Check uploaded logs."
+          }
+
+      - name: Upload logs, audit reports, and any built APPX
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: khoilegram-1607-${{ inputs.platform }}
+          path: |
+            out\*.txt
+            out\*.log
+            out\*.cer
+            src\Khoilegram\AppPackages\**\*.appx
+            src\Khoilegram\AppPackages\**\*.appxbundle
+            src\Khoilegram\AppPackages\**\*.cer
+          if-no-files-found: warn
