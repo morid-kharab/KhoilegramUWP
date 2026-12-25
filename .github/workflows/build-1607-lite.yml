@@ -18,6 +18,10 @@ on:
         description: "Strip background notification tasks and AppCenter telemetry"
         type: boolean
         default: true
+      allow_boot_test_without_api_keys:
+        description: "Bypass API key check to build a boot-test APPX (cannot log in until TG_API_ID/HASH are added)"
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -116,6 +120,7 @@ jobs:
           $targetSdk = "$env:TARGET_SDK"
           $toolset = "$env:TARGET_TOOLSET"
           $strip = "${{ inputs.strip_bloat }}" -eq "true"
+          $allowBootTest = "${{ inputs.allow_boot_test_without_api_keys }}" -eq "true"
 
           # Write Constants.Secret.cs if GitHub Secrets are configured
           if ($env:TG_API_ID -and $env:TG_API_HASH) {
@@ -136,6 +141,8 @@ jobs:
           "@
             Set-Content "src\Khoilegram\Constants.Secret.cs" $secretCs -Encoding UTF8
             "Constants.Secret.cs: generated from GitHub Secrets" | Tee-Object -Append out\env-info.txt
+          } elseif ($allowBootTest) {
+            "Constants.Secret.cs: skipped (boot-test mode — will not sign in to Telegram)" | Tee-Object -Append out\env-info.txt
           } else {
             "Constants.Secret.cs: NOT generated (add TG_API_ID & TG_API_HASH secrets to package APPX)" | Tee-Object -Append out\env-info.txt
           }
@@ -360,11 +367,21 @@ jobs:
             }
           }
 
-          # Update Khoilegram.csproj: WinUI -> 2.1.190606001, add WinUI21CompatStub.cs, strip Tasks/AppCenter
+          # Update Khoilegram.csproj: clear hardcoded thumbprint, WinUI -> 2.1.190606001, add compat stub, strip Tasks/AppCenter
           $csprojPath = "src\Khoilegram\Khoilegram.csproj"
           [xml]$csproj = Get-Content $csprojPath -Raw
           $ns = New-Object System.Xml.XmlNamespaceManager($csproj.NameTable)
           $ns.AddNamespace("msb", $csproj.DocumentElement.NamespaceURI)
+
+          foreach ($tpNode in $csproj.SelectNodes("//msb:PackageCertificateThumbprint | //msb:PackageCertificateKeyFile", $ns)) {
+            [void]$tpNode.ParentNode.RemoveChild($tpNode)
+          }
+
+          if ($allowBootTest) {
+            foreach ($credNode in $csproj.SelectNodes("//msb:Target[@Name='RequireTdlibCredentialsForPackage']", $ns)) {
+              [void]$credNode.ParentNode.RemoveChild($credNode)
+            }
+          }
 
           $winuiRef = $csproj.SelectSingleNode("//msb:PackageReference[@Include='Microsoft.UI.Xaml']", $ns)
           if ($winuiRef) {
@@ -426,6 +443,8 @@ jobs:
           Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pwd | Out-Null
           Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
           "CERT_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CERT_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "Generated Cert Thumbprint: $($cert.Thumbprint)" | Tee-Object -Append out\env-info.txt
 
       - name: Restore NuGet packages and resolve UWP Numerics paths
         shell: pwsh
@@ -483,6 +502,7 @@ jobs:
             "/p:UapAppxPackageBuildMode=SideloadOnly",
             "/p:AppxPackageSigningEnabled=true",
             "/p:PackageCertificateKeyFile=$env:CERT_PFX",
+            "/p:PackageCertificateThumbprint=$env:CERT_THUMBPRINT",
             "/p:PackageCertificatePassword=khoilegram",
             "/flp1:logfile=out\build-errors.log;errorsonly",
             "/flp2:logfile=out\build-full.log;verbosity=minimal"
