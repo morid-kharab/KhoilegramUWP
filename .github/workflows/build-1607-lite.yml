@@ -18,6 +18,10 @@ on:
         description: "Strip background notification tasks and AppCenter telemetry"
         type: boolean
         default: true
+      fast_dev_build:
+        description: "Skip .NET Native AOT (~2 min build for testing; uncheck for final release)"
+        type: boolean
+        default: true
       allow_boot_test_without_api_keys:
         description: "Bypass API key check to build a boot-test APPX (cannot log in until TG_API_ID/HASH are added)"
         type: boolean
@@ -30,6 +34,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.nuget\packages
+            src\packages
+          key: nuget-${{ inputs.platform }}-${{ hashFiles('src/**/packages.config', 'src/Khoilegram/Khoilegram.csproj') }}
+          restore-keys: |
+            nuget-${{ inputs.platform }}-
 
       - name: Setup NuGet
         uses: nuget/setup-nuget@v2
@@ -53,6 +67,7 @@ jobs:
           }
           "Installed WindowsMobile Extension SDKs: $($installed -join ', ')" | Tee-Object out\env-info.txt
           "Installed ARM PlatformToolsets: $($toolsets -join ', ')" | Tee-Object -Append out\env-info.txt
+          "Fast Dev Build (No .NET Native): ${{ inputs.fast_dev_build }}" | Tee-Object -Append out\env-info.txt
 
           if ($installed -contains "10.0.18362.0") {
             $sdk = "10.0.18362.0"
@@ -120,7 +135,18 @@ jobs:
           $targetSdk = "$env:TARGET_SDK"
           $toolset = "$env:TARGET_TOOLSET"
           $strip = "${{ inputs.strip_bloat }}" -eq "true"
+          $fastDev = "${{ inputs.fast_dev_build }}" -eq "true"
           $allowBootTest = "${{ inputs.allow_boot_test_without_api_keys }}" -eq "true"
+
+          # Dump startup XAML/code files for rapid diagnosis
+          $inspect = New-Object System.Text.StringBuilder
+          foreach ($f in @("src\Khoilegram\App.xaml", "src\Khoilegram\Views\Host\RootPage.xaml", "src\Khoilegram\Views\Host\RootPage.xaml.cs", "src\Khoilegram\Themes\ReplaceRevealBrushes.xaml")) {
+            if (Test-Path $f) {
+              [void]$inspect.AppendLine("=== $f ===")
+              [void]$inspect.AppendLine((Get-Content $f -Raw))
+            }
+          }
+          Set-Content "out\startup-inspect.txt" $inspect.ToString() -Encoding UTF8
 
           # Write Constants.Secret.cs if GitHub Secrets are configured
           if ($env:TG_API_ID -and $env:TG_API_HASH) {
@@ -333,6 +359,17 @@ jobs:
             }
           }
 
+          # In fast_dev_build, wrap InitializeComponent() across all XAML code-behind files to log exact XAML crash to LocalState\crash-1607.txt
+          if ($fastDev) {
+            Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml.cs" | Where-Object { $_.Name -ne "App.xaml.cs" -and $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object {
+              $raw = Get-Content $_.FullName -Raw
+              $upd = [regex]::Replace($raw, '(?m)^([ \t]*)(?:this\.)?InitializeComponent\(\);[ \t]*$', '$1try { this.InitializeComponent(); } catch (global::System.Exception __ex) { try { global::System.IO.File.AppendAllText(global::System.IO.Path.Combine(global::Windows.Storage.ApplicationData.Current.LocalFolder.Path, "crash-1607.txt"), "=== " + this.GetType().FullName + " ===\r\n" + __ex.ToString() + "\r\n\r\n"); } catch { } throw; }')
+              if ($upd -ne $raw) {
+                Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
+              }
+            }
+          }
+
           $winuiStub = @'
           namespace Microsoft.UI.Xaml.Controls {
               public enum TeachingTipPlacementMode {
@@ -367,7 +404,7 @@ jobs:
             }
           }
 
-          # Update Khoilegram.csproj: clear hardcoded thumbprint, WinUI -> 2.1.190606001, add compat stub, strip Tasks/AppCenter
+          # Update Khoilegram.csproj: clear hardcoded thumbprint, WinUI -> 2.1.190606001, fast_dev toggle, strip Tasks/AppCenter
           $csprojPath = "src\Khoilegram\Khoilegram.csproj"
           [xml]$csproj = Get-Content $csprojPath -Raw
           $ns = New-Object System.Xml.XmlNamespaceManager($csproj.NameTable)
@@ -375,6 +412,12 @@ jobs:
 
           foreach ($tpNode in $csproj.SelectNodes("//msb:PackageCertificateThumbprint | //msb:PackageCertificateKeyFile", $ns)) {
             [void]$tpNode.ParentNode.RemoveChild($tpNode)
+          }
+
+          if ($fastDev) {
+            foreach ($dnNode in $csproj.SelectNodes("//msb:UseDotNetNativeToolchain", $ns)) {
+              $dnNode.InnerText = "false"
+            }
           }
 
           if ($allowBootTest) {
@@ -462,7 +505,6 @@ jobs:
           $nugetRoot = Join-Path $env:USERPROFILE ".nuget\packages"
           if ($env:NUGET_PACKAGES) { $nugetRoot = $env:NUGET_PACKAGES }
 
-          # Explicitly inject Microsoft.UI.Xaml.2.1 PackageDependency into Package.appxmanifest (fixes WinUI 2.1 .NET Native bug)
           $platPattern = if ("${{ inputs.platform }}" -eq "ARM") { '\\arm\\' } else { '\\x64\\' }
           $winuiAppx = Get-ChildItem (Join-Path $nugetRoot "microsoft.ui.xaml\2.1.190606001") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match $platPattern -and $_.FullName -match 'Release' } | Select-Object -First 1
@@ -519,13 +561,16 @@ jobs:
           "NUMERICS_REF=$refRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "NUMERICS_RT=$rtRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Build Khoilegram and export WinUI 2.1 ARM dependency
+      - name: Build Khoilegram and export dependencies
         shell: pwsh
         run: |
           $solDir = (Resolve-Path "src").Path + "\"
+          $fastDev = "${{ inputs.fast_dev_build }}" -eq "true"
           $args = @(
             "src\Khoilegram\Khoilegram.csproj",
             "/t:Build",
+            "/m",
+            "/p:CL_MPCount=4",
             "/p:Configuration=Release",
             "/p:Platform=${{ inputs.platform }}",
             "/p:SolutionDir=$solDir",
@@ -544,6 +589,9 @@ jobs:
             "/flp1:logfile=out\build-errors.log;errorsonly",
             "/flp2:logfile=out\build-full.log;verbosity=minimal"
           )
+          if ($fastDev) {
+            $args += "/p:UseDotNetNativeToolchain=false"
+          }
           if ("${{ inputs.platform }}" -eq "ARM") {
             $args += "/p:ModernTdlibPrebuilt=true"
             $args += "/p:ModernTdlibRoot=$env:TDLIB_ROOT"
