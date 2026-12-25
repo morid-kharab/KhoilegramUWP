@@ -27,6 +27,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup NuGet
+        uses: nuget/setup-nuget@v2
+
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
@@ -60,7 +63,15 @@ jobs:
 
           "TARGET_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
           "TARGET_TOOLSET=$ts" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "Selected TargetPlatformVersion: $sdk | PlatformToolset: $ts"
+
+      - name: Restore legacy C++ packages.config dependencies
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src\packages | Out-Null
+          Get-ChildItem src -Recurse -Filter "packages.config" | ForEach-Object {
+            Write-Host "Restoring $($_.FullName) -> src\packages"
+            & nuget restore $_.FullName -PackagesDirectory src\packages -NonInteractive
+          }
 
       - name: Download prebuilt TDLib 1.8.66 (ARM)
         if: ${{ inputs.platform == 'ARM' }}
@@ -96,7 +107,7 @@ jobs:
           }
           "TDLIB_ROOT=$stagedDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Patch C++/C# projects for 1607, retarget toolset, and strip bloat
+      - name: Patch projects for 1607, downgrade WinUI to 2.1, fix C++ includes, and strip bloat
         shell: pwsh
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
@@ -125,9 +136,40 @@ jobs:
           }
           "@
             Set-Content "src\Khoilegram\Constants.Secret.cs" $secretCs -Encoding UTF8
-            Write-Host "Generated src\Khoilegram\Constants.Secret.cs from GitHub Secrets."
-          } else {
-            Write-Host "TG_API_ID / TG_API_HASH secrets not set (compile check will still run)."
+          }
+
+          # Dump snippets for 15063-only APIs and libopusfile.vcxproj in case we need to patch them next
+          $dump = @()
+          foreach ($f in @(
+            "src\Libraries\libopusfile\libopusfile.vcxproj",
+            "src\Khoilegram\Common\Extensions.cs",
+            "src\Khoilegram\Themes\TeachingTip.xaml",
+            "src\Khoilegram\Controls\Brushes\TiledBrush.cs",
+            "src\Khoilegram\Controls\Chats\ChatListView.cs",
+            "src\Khoilegram\Common\PlaceholderHelper.cs"
+          )) {
+            if (Test-Path $f) {
+              $dump += "================ $f ================"
+              $lines = Get-Content $f
+              if ($f -like "*PlaceholderHelper.cs") {
+                $dump += $lines[420..([Math]::Min($lines.Count - 1, 470))]
+              } elseif ($f -like "*Extensions.cs") {
+                $dump += $lines[60..([Math]::Min($lines.Count - 1, 130))]
+              } elseif ($f -like "*ChatListView.cs") {
+                $dump += $lines[0..([Math]::Min($lines.Count - 1, 60))]
+              } else {
+                $dump += $lines
+              }
+            }
+          }
+          $dump | Set-Content out\snippets-to-patch.txt -Encoding UTF8
+
+          # Fix libopusfile include directories so ogg/ogg.h and opus.h resolve without SolutionDir
+          $opusFileProj = "src\Libraries\libopusfile\libopusfile.vcxproj"
+          if (Test-Path $opusFileProj) {
+            $raw = Get-Content $opusFileProj -Raw
+            $raw = $raw -replace '<AdditionalIncludeDirectories>', '<AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\..\libogg\include;$(MSBuildProjectDirectory)\..\libopus\include;'
+            Set-Content $opusFileProj $raw -Encoding UTF8 -NoNewline
           }
 
           # Retarget SDK versions and C++ PlatformToolset (v141 -> v143) across all projects
@@ -165,7 +207,28 @@ jobs:
             Set-Content $genXaml $upd -Encoding UTF8 -NoNewline
           }
 
-          # Strip Khoilegram.Native.Tasks and dead AppCenter packages + inject zero-overhead AppCenter stub
+          # Swap WinUI 2.4-only muxc:ProgressRing to built-in UWP ProgressRing
+          foreach ($xf in @("src\Khoilegram\Controls\Drawers\AnimationDrawer.xaml", "src\Khoilegram\Views\Chats\ChatStatisticsPage.xaml")) {
+            if (Test-Path $xf) {
+              $raw = Get-Content $xf -Raw
+              $upd = $raw -replace '<muxc:ProgressRing', '<ProgressRing' -replace '</muxc:ProgressRing>', '</ProgressRing>'
+              Set-Content $xf $upd -Encoding UTF8 -NoNewline
+            }
+          }
+
+          # Update Khoilegram.csproj: downgrade Microsoft.UI.Xaml -> 2.1.190606001 (14393-compatible) and strip Tasks/AppCenter
+          $csprojPath = "src\Khoilegram\Khoilegram.csproj"
+          [xml]$csproj = Get-Content $csprojPath -Raw
+          $ns = New-Object System.Xml.XmlNamespaceManager($csproj.NameTable)
+          $ns.AddNamespace("msb", $csproj.DocumentElement.NamespaceURI)
+
+          $winuiRef = $csproj.SelectSingleNode("//msb:PackageReference[@Include='Microsoft.UI.Xaml']", $ns)
+          if ($winuiRef) {
+            $verNode = $winuiRef.SelectSingleNode("msb:Version", $ns)
+            if ($verNode) { $verNode.InnerText = "2.1.190606001" }
+            elseif ($winuiRef.HasAttribute("Version")) { $winuiRef.SetAttribute("Version", "2.1.190606001") }
+          }
+
           if ($strip) {
             $stubCode = @'
           using System;
@@ -189,10 +252,6 @@ jobs:
           '@
             Set-Content "src\Khoilegram\AppCenterStub.cs" $stubCode -Encoding UTF8
 
-            $csprojPath = "src\Khoilegram\Khoilegram.csproj"
-            [xml]$csproj = Get-Content $csprojPath -Raw
-            $ns = New-Object System.Xml.XmlNamespaceManager($csproj.NameTable)
-            $ns.AddNamespace("msb", $csproj.DocumentElement.NamespaceURI)
             foreach ($node in $csproj.SelectNodes("//msb:ProjectReference[contains(@Include,'Khoilegram.Native.Tasks')] | //msb:PackageReference[starts-with(@Include,'Microsoft.AppCenter')]", $ns)) {
               [void]$node.ParentNode.RemoveChild($node)
             }
@@ -202,8 +261,8 @@ jobs:
               $stubEl.SetAttribute("Include", "AppCenterStub.cs")
               [void]$compileGroup.AppendChild($stubEl)
             }
-            $csproj.Save((Resolve-Path $csprojPath))
           }
+          $csproj.Save((Resolve-Path $csprojPath))
 
       - name: Generate self-signed sideload certificate
         shell: pwsh
@@ -218,14 +277,16 @@ jobs:
           Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
           "CERT_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Build Khoilegram and inspect WinUI 2.4.2 framework manifest
+      - name: Build Khoilegram and export WinUI 2.1 ARM dependency
         shell: pwsh
         run: |
+          $solDir = (Resolve-Path "src").Path + "\"
           $args = @(
             "src\Khoilegram\Khoilegram.csproj",
             "/t:Restore,Build",
             "/p:Configuration=Release",
             "/p:Platform=${{ inputs.platform }}",
+            "/p:SolutionDir=$solDir",
             "/p:UseModernTdlib=true",
             "/p:UseModernTgCalls=false",
             "/p:AppxBundle=Never",
@@ -244,31 +305,20 @@ jobs:
           $code = $LASTEXITCODE
           "MSBuild Exit Code: $code" | Tee-Object -Append out\env-info.txt
 
-          # Locate WinUI 2.4.2 ARM framework appx in NuGet cache and dump its AppxManifest.xml
+          # Copy Microsoft.UI.Xaml 2.1 ARM framework appx into out\ for sideloading on 1607
           $nugetRoot = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE ".nuget\packages" }
-          $winuiAppx = Get-ChildItem (Join-Path $nugetRoot "microsoft.ui.xaml") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue |
+          $winuiAppx = Get-ChildItem (Join-Path $nugetRoot "microsoft.ui.xaml\2.1.190606001") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match '\\arm\\' -and $_.FullName -match 'Release' } | Select-Object -First 1
-          if (-not $winuiAppx) {
-            $winuiAppx = Get-ChildItem (Join-Path $nugetRoot "microsoft.ui.xaml") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue | Select-Object -First 1
-          }
           if ($winuiAppx) {
-            "WinUI Appx: $($winuiAppx.FullName)" | Tee-Object -Append out\env-info.txt
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $zip = [System.IO.Compression.ZipFile]::OpenRead($winuiAppx.FullName)
-            $entry = $zip.GetEntry("AppxManifest.xml")
-            if ($entry) {
-              $sr = New-Object System.IO.StreamReader($entry.Open())
-              $sr.ReadToEnd() | Set-Content out\winui-framework-manifest.xml -Encoding UTF8
-              $sr.Close()
-            }
-            $zip.Dispose()
+            Copy-Item $winuiAppx.FullName -Destination "out\$($winuiAppx.Name)" -Force
+            "WinUI 2.1 Appx exported: $($winuiAppx.Name)" | Tee-Object -Append out\env-info.txt
           }
 
           if ($code -ne 0) {
             Write-Warning "Build exited with code $code. Review build-errors.log in artifacts."
           }
 
-      - name: Upload logs, reports, and any built APPX
+      - name: Upload logs, reports, dependencies, and any built APPX
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -278,6 +328,7 @@ jobs:
             out\*.xml
             out\*.log
             out\*.cer
+            out\*.appx
             src\Khoilegram\AppPackages\**\*.appx
             src\Khoilegram\AppPackages\**\*.appxbundle
             src\Khoilegram\AppPackages\**\*.cer
