@@ -137,26 +137,24 @@ jobs:
             Set-Content "src\Khoilegram\Constants.Secret.cs" $secretCs -Encoding UTF8
           }
 
-          # Dump Numerics targets from Khoilegram.csproj + all 15063 API callers
-          $csprojLines = Get-Content "src\Khoilegram\Khoilegram.csproj"
-          $numReport = @("=== Khoilegram.csproj Numerics / 15063 references ===")
-          for ($i = 0; $i -lt $csprojLines.Count; $i++) {
-            if ($csprojLines[$i] -match 'Numerics|15063') {
-              $numReport += "$($i+1): $($csprojLines[$i])"
+          # Dump callers of LoadedImageSurface / TiledBrush so we can replace them for 14393 runtime safety
+          $callDump = @()
+          foreach ($item in @(
+            @{ Path = "src\Khoilegram\Controls\Chats\ChatListViewItem.cs"; Start = 165; End = 225 },
+            @{ Path = "src\Khoilegram\Controls\Chats\ChatBackgroundPresenter.cs"; Start = 140; End = 215 },
+            @{ Path = "src\Khoilegram\Views\BackgroundPage.xaml"; Start = 425; End = 455 },
+            @{ Path = "src\Khoilegram\Views\BackgroundPage.xaml.cs"; Start = 195; End = 225 },
+            @{ Path = "src\Khoilegram\Views\BackgroundPage.xaml.cs"; Start = 375; End = 405 }
+          )) {
+            if (Test-Path $item.Path) {
+              $lines = Get-Content $item.Path
+              $callDump += "=== $($item.Path) ($($item.Start)-$($item.End)) ==="
+              $s = [Math]::Max(0, $item.Start - 1)
+              $e = [Math]::Min($lines.Count - 1, $item.End - 1)
+              for ($i = $s; $i -le $e; $i++) { $callDump += "$($i+1): $($lines[$i])" }
             }
           }
-          $numReport += "=== Khoilegram.csproj lines 2920-3030 ==="
-          $sIdx = [Math]::Max(0, 2919)
-          $eIdx = [Math]::Min($csprojLines.Count - 1, 3030)
-          for ($i = $sIdx; $i -le $eIdx; $i++) {
-            $numReport += "$($i+1): $($csprojLines[$i])"
-          }
-          $numReport | Set-Content out\numerics-targets.txt -Encoding UTF8
-
-          Get-ChildItem "src\Khoilegram" -Recurse -Include *.cs, *.xaml |
-            Select-String -Pattern 'TiledBrush|GetVectorSurface|GetReplySwipeIcon|XamlCompositionBrushBase|LoadedImageSurface' |
-            ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" } |
-            Set-Content out\15063-usages.txt -Encoding UTF8
+          $callDump | Set-Content out\15063-callers.txt -Encoding UTF8
 
           # Fix libopusfile include directories
           $opusFileProj = "src\Libraries\libopusfile\libopusfile.vcxproj"
@@ -308,7 +306,7 @@ jobs:
           Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
           "CERT_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Restore NuGet packages and resolve ARM System.Numerics.Vectors path
+      - name: Restore NuGet packages and resolve UWP Numerics paths
         shell: pwsh
         run: |
           $solDir = (Resolve-Path "src").Path + "\"
@@ -319,43 +317,34 @@ jobs:
             /p:SolutionDir=$solDir `
             /p:UseModernTdlib=true `
             /p:UseModernTgCalls=false
+          "Restore Exit Code: $LASTEXITCODE" | Tee-Object -Append out\env-info.txt
 
-          $searchRoots = @(
-            (if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE ".nuget\packages" }),
-            "${env:ProgramFiles(x86)}\Microsoft SDKs\UWPNuGetPackages"
-          ) | Where-Object { Test-Path $_ }
+          $nugetRoot = Join-Path $env:USERPROFILE ".nuget\packages"
+          if ($env:NUGET_PACKAGES) { $nugetRoot = $env:NUGET_PACKAGES }
 
-          $dlls = foreach ($r in $searchRoots) {
-            Get-ChildItem $r -Recurse -Filter "System.Numerics.Vectors.dll" -ErrorAction SilentlyContinue
+          $refRoot = Join-Path $nugetRoot "microsoft.netcore.universalwindowsplatform\6.2.10\ref\uap10.0.15138"
+          $rtRoot = Join-Path $nugetRoot "runtime.win10-arm-aot.microsoft.netcore.universalwindowsplatform\6.2.10\runtimes\win10-arm-aot\lib\uap10.0.15138"
+
+          if (-not (Test-Path (Join-Path $rtRoot "System.Numerics.Vectors.dll"))) {
+            Write-Host "Installing ARM AOT runtime package explicitly into src\packages..."
+            & nuget install runtime.win10-arm-aot.microsoft.netcore.universalwindowsplatform -Version 6.2.10 -OutputDirectory src\packages -NonInteractive
+            $altRt = Get-ChildItem "src\packages" -Recurse -Filter "System.Numerics.Vectors.dll" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match 'win10-arm-aot' } | Select-Object -First 1
+            if ($altRt) { $rtRoot = $altRt.DirectoryName }
           }
-          "=== Found System.Numerics.Vectors.dll ===" | Out-File -Append out\numerics-targets.txt
-          $dlls.FullName | Out-File -Append out\numerics-targets.txt
 
-          # Pick best runtime and reference assemblies for ARM UWP
-          $runtimeDll = $dlls | Where-Object { $_.FullName -match 'win10-arm' -and $_.FullName -notmatch 'aot' -and $_.FullName -notmatch '\\ref\\' } | Select-Object -First 1
-          if (-not $runtimeDll) { $runtimeDll = $dlls | Where-Object { $_.FullName -match 'uap10|netcore50' -and $_.FullName -notmatch '\\ref\\' } | Select-Object -First 1 }
-          if (-not $runtimeDll) { $runtimeDll = $dlls | Where-Object { $_.FullName -match '4\.1\.1' -and $_.FullName -notmatch '\\ref\\' } | Select-Object -First 1 }
-          if (-not $runtimeDll) { $runtimeDll = $dlls | Where-Object { $_.FullName -notmatch '\\ref\\' } | Select-Object -First 1 }
-
-          $refDll = $dlls | Where-Object { $_.FullName -match '4\.1\.1' -and $_.FullName -match '\\ref\\' } | Select-Object -First 1
-          if (-not $refDll) { $refDll = $runtimeDll }
-
-          # Auto-detect the exact property name Khoilegram.csproj checks in its error message
-          $raw = Get-Content "src\Khoilegram\Khoilegram.csproj" -Raw
-          $extraProps = @()
-          if ($runtimeDll) {
-            "Selected Runtime DLL: $($runtimeDll.FullName)" | Tee-Object -Append out\env-info.txt
-            if ($raw -match 'The ARM UWP System\.Numerics\.Vectors runtime was not found at \$\(([^)]+)\)') {
-              $propName = $Matches[1]
-              $val = if ($raw -match [regex]::Escape("`$($propName)\System.Numerics.Vectors.dll")) { $runtimeDll.DirectoryName } else { $runtimeDll.FullName }
-              $extraProps += "/p:$propName=$val"
-              "Resolved $propName=$val" | Tee-Object -Append out\env-info.txt
-            }
+          if (-not (Test-Path (Join-Path $refRoot "System.Numerics.Vectors.dll"))) {
+            $altRef = Get-ChildItem $nugetRoot -Recurse -Filter "System.Numerics.Vectors.dll" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match 'microsoft\.netcore\.universalwindowsplatform\\6\.2\.10\\ref' } | Select-Object -First 1
+            if ($altRef) { $refRoot = $altRef.DirectoryName }
           }
-          if ($refDll -and $raw -match 'UwpNumericsReferenceRoot') {
-            $extraProps += "/p:UwpNumericsReferenceRoot=$($refDll.DirectoryName)"
-          }
-          $extraProps -join "`n" | Set-Content out\extra-msbuild-props.txt -Encoding UTF8
+
+          "NUGET_ROOT=$nugetRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "NUMERICS_REF=$refRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "NUMERICS_RT=$rtRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "NuGetRoot: $nugetRoot" | Tee-Object -Append out\env-info.txt
+          "NumericsRef: $refRoot (Exists: $(Test-Path $refRoot))" | Tee-Object -Append out\env-info.txt
+          "NumericsRt: $rtRoot (Exists: $(Test-Path $rtRoot))" | Tee-Object -Append out\env-info.txt
 
       - name: Build Khoilegram and export WinUI 2.1 ARM dependency
         shell: pwsh
@@ -367,6 +356,9 @@ jobs:
             "/p:Configuration=Release",
             "/p:Platform=${{ inputs.platform }}",
             "/p:SolutionDir=$solDir",
+            "/p:NuGetPackageRoot=$env:NUGET_ROOT",
+            "/p:UwpNumericsReferenceRoot=$env:NUMERICS_REF",
+            "/p:ModernUwpNumericsRuntimeRoot=$env:NUMERICS_RT",
             "/p:UseModernTdlib=true",
             "/p:UseModernTgCalls=false",
             "/p:AppxBundle=Never",
@@ -381,16 +373,12 @@ jobs:
             $args += "/p:ModernTdlibPrebuilt=true"
             $args += "/p:ModernTdlibRoot=$env:TDLIB_ROOT"
           }
-          if (Test-Path out\extra-msbuild-props.txt) {
-            $args += (Get-Content out\extra-msbuild-props.txt | Where-Object { $_ -and $_.Trim() -ne '' })
-          }
 
           & msbuild @args
           $code = $LASTEXITCODE
           "MSBuild Exit Code: $code" | Tee-Object -Append out\env-info.txt
 
-          $nugetRoot = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE ".nuget\packages" }
-          $winuiAppx = Get-ChildItem (Join-Path $nugetRoot "microsoft.ui.xaml\2.1.190606001") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue |
+          $winuiAppx = Get-ChildItem (Join-Path $env:NUGET_ROOT "microsoft.ui.xaml\2.1.190606001") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match '\\arm\\' -and $_.FullName -match 'Release' } | Select-Object -First 1
           if ($winuiAppx) {
             Copy-Item $winuiAppx.FullName -Destination "out\$($winuiAppx.Name)" -Force
