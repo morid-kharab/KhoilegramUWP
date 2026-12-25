@@ -106,7 +106,7 @@ jobs:
           }
           "TDLIB_ROOT=$stagedDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Patch projects for 1607, WinUI 2.1, TeachingTip, and strip bloat
+      - name: Patch projects, Conditional XAML, x:Load, 15063 APIs, WinUI 2.1, and strip bloat
         shell: pwsh
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
@@ -136,25 +136,6 @@ jobs:
           "@
             Set-Content "src\Khoilegram\Constants.Secret.cs" $secretCs -Encoding UTF8
           }
-
-          # Dump callers of LoadedImageSurface / TiledBrush so we can replace them for 14393 runtime safety
-          $callDump = @()
-          foreach ($item in @(
-            @{ Path = "src\Khoilegram\Controls\Chats\ChatListViewItem.cs"; Start = 165; End = 225 },
-            @{ Path = "src\Khoilegram\Controls\Chats\ChatBackgroundPresenter.cs"; Start = 140; End = 215 },
-            @{ Path = "src\Khoilegram\Views\BackgroundPage.xaml"; Start = 425; End = 455 },
-            @{ Path = "src\Khoilegram\Views\BackgroundPage.xaml.cs"; Start = 195; End = 225 },
-            @{ Path = "src\Khoilegram\Views\BackgroundPage.xaml.cs"; Start = 375; End = 405 }
-          )) {
-            if (Test-Path $item.Path) {
-              $lines = Get-Content $item.Path
-              $callDump += "=== $($item.Path) ($($item.Start)-$($item.End)) ==="
-              $s = [Math]::Max(0, $item.Start - 1)
-              $e = [Math]::Min($lines.Count - 1, $item.End - 1)
-              for ($i = $s; $i -le $e; $i++) { $callDump += "$($i+1): $($lines[$i])" }
-            }
-          }
-          $callDump | Set-Content out\15063-callers.txt -Encoding UTF8
 
           # Fix libopusfile include directories
           $opusFileProj = "src\Libraries\libopusfile\libopusfile.vcxproj"
@@ -191,6 +172,43 @@ jobs:
             $xml.Save($_.FullName)
           }
 
+          # Transform all XAML files for 14393: resolve Conditional XAML (contract >= 4) and strip x:Load
+          Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml" | ForEach-Object {
+            $raw = Get-Content $_.FullName -Raw
+            $upd = $raw
+
+            # 1. Resolve IsApiContractPresent / IsApiContractNotPresent namespaces
+            $nsMatches = [regex]::Matches($upd, 'xmlns:([A-Za-z0-9_]+)="[^"]*\?(IsApiContractPresent|IsApiContractNotPresent)\([^,]+,\s*(\d+)\)"')
+            foreach ($m in $nsMatches) {
+              $prefix = $m.Groups[1].Value
+              $kind = $m.Groups[2].Value
+              $ver = [int]$m.Groups[3].Value
+              $isTrueOn14393 = ($kind -eq 'IsApiContractPresent' -and $ver -le 3) -or ($kind -eq 'IsApiContractNotPresent' -and $ver -ge 4)
+
+              # Remove the xmlns declaration
+              $upd = $upd -replace ('\s*' + [regex]::Escape($m.Value)), ''
+
+              if ($isTrueOn14393) {
+                # Unwrap prefix:Element -> Element and prefix:Attr -> Attr
+                $upd = $upd -replace "<$([regex]::Escape($prefix)):([A-Za-z0-9_\.]+)", '<$1'
+                $upd = $upd -replace "</$([regex]::Escape($prefix)):([A-Za-z0-9_\.]+)>", '</$1>'
+                $upd = $upd -replace "\b$([regex]::Escape($prefix)):([A-Za-z0-9_\.]+)=", '$1='
+              } else {
+                # Remove self-closing elements, paired elements, and attributes for this prefix
+                $upd = [regex]::Replace($upd, "<$([regex]::Escape($prefix)):[A-Za-z0-9_\.]+\b[^>]*/>", '')
+                $upd = [regex]::Replace($upd, "(?s)<$([regex]::Escape($prefix)):([A-Za-z0-9_\.]+)\b[^>]*>.*?</$([regex]::Escape($prefix)):\1>", '')
+                $upd = [regex]::Replace($upd, "\s+$([regex]::Escape($prefix)):[A-Za-z0-9_\.]+=`"[^`"]*`"", '')
+              }
+            }
+
+            # 2. Strip x:Load="..." attributes (unsupported on 14393)
+            $upd = [regex]::Replace($upd, '\s+x:Load="[^"]*"', '')
+
+            if ($upd -ne $raw) {
+              Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
+            }
+          }
+
           # Strip 15063-only XYFocusKeyboardNavigation attribute from Generic.xaml
           $genXaml = "src\Khoilegram\Themes\Generic.xaml"
           if (Test-Path $genXaml) {
@@ -206,6 +224,50 @@ jobs:
               $upd = $raw -replace '<muxc:ProgressRing', '<ProgressRing' -replace '</muxc:ProgressRing>', '</ProgressRing>'
               Set-Content $xf $upd -Encoding UTF8 -NoNewline
             }
+          }
+
+          # Replace 15063-only TiledBrush (XamlCompositionBrushBase) with 14393-safe SolidColorBrush
+          $tiledCs = @'
+          using System;
+          using Windows.UI;
+          using Windows.UI.Xaml.Media;
+
+          namespace Khoilegram.Controls.Brushes
+          {
+              public class TiledBrush : SolidColorBrush
+              {
+                  public Uri Source { get; set; }
+                  public object SvgSource { get; set; }
+
+                  public TiledBrush() : base(Colors.Transparent) { }
+                  public TiledBrush(int width, int height) : base(Colors.Transparent) { }
+              }
+          }
+          '@
+          Set-Content "src\Khoilegram\Controls\Brushes\TiledBrush.cs" $tiledCs -Encoding UTF8
+
+          # Replace 15063-only LoadedImageSurface in PlaceholderHelper.cs
+          $phCs = "src\Khoilegram\Common\PlaceholderHelper.cs"
+          if (Test-Path $phCs) {
+            $raw = Get-Content $phCs -Raw
+            $upd = [regex]::Replace($raw, '(?s)public static LoadedImageSurface GetVectorSurface\(IProtoService protoService, File file, Color foreground\).*?private static string GetSvgXml', "public static object GetVectorSurface(IProtoService protoService, File file, Color foreground)`r`n        {`r`n            return null;`r`n        }`r`n`r`n        private static string GetSvgXml")
+            Set-Content $phCs $upd -Encoding UTF8 -NoNewline
+          }
+
+          # Replace 15063-only LoadedImageSurface in ChatListView.cs and ChatListViewItem.cs
+          $clvCs = "src\Khoilegram\Controls\Chats\ChatListView.cs"
+          if (Test-Path $clvCs) {
+            $raw = Get-Content $clvCs -Raw
+            $upd = $raw -replace 'private LoadedImageSurface _replySwipeIcon;', ''
+            $upd = [regex]::Replace($upd, '(?s)internal LoadedImageSurface GetReplySwipeIcon\(\).*?\}', '')
+            Set-Content $clvCs $upd -Encoding UTF8 -NoNewline
+          }
+          $clviCs = "src\Khoilegram\Controls\Chats\ChatListViewItem.cs"
+          if (Test-Path $clviCs) {
+            $raw = Get-Content $clviCs -Raw
+            $upd = [regex]::Replace($raw, '(?s)var mask = compositor\.CreateMaskBrush\(\);.*?_replyIndicator\.Brush = mask;', '_replyIndicator = compositor.CreateSpriteVisual();`r`n                _replyIndicator.Brush = compositor.CreateColorBrush(new UISettings().GetColorValue(UIColorType.Accent));')
+            $upd = $upd -replace '_replyIndicator = compositor\.CreateSpriteVisual\(\);\s*_replyIndicator = compositor\.CreateSpriteVisual\(\);', '_replyIndicator = compositor.CreateSpriteVisual();'
+            Set-Content $clviCs $upd -Encoding UTF8 -NoNewline
           }
 
           # Neutralize WinUI 2.2+ TeachingTip.xaml and replace ShowTeachingTip with UWP Flyout
@@ -326,7 +388,6 @@ jobs:
           $rtRoot = Join-Path $nugetRoot "runtime.win10-arm-aot.microsoft.netcore.universalwindowsplatform\6.2.10\runtimes\win10-arm-aot\lib\uap10.0.15138"
 
           if (-not (Test-Path (Join-Path $rtRoot "System.Numerics.Vectors.dll"))) {
-            Write-Host "Installing ARM AOT runtime package explicitly into src\packages..."
             & nuget install runtime.win10-arm-aot.microsoft.netcore.universalwindowsplatform -Version 6.2.10 -OutputDirectory src\packages -NonInteractive
             $altRt = Get-ChildItem "src\packages" -Recurse -Filter "System.Numerics.Vectors.dll" -ErrorAction SilentlyContinue |
               Where-Object { $_.FullName -match 'win10-arm-aot' } | Select-Object -First 1
@@ -342,9 +403,6 @@ jobs:
           "NUGET_ROOT=$nugetRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "NUMERICS_REF=$refRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "NUMERICS_RT=$rtRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "NuGetRoot: $nugetRoot" | Tee-Object -Append out\env-info.txt
-          "NumericsRef: $refRoot (Exists: $(Test-Path $refRoot))" | Tee-Object -Append out\env-info.txt
-          "NumericsRt: $rtRoot (Exists: $(Test-Path $rtRoot))" | Tee-Object -Append out\env-info.txt
 
       - name: Build Khoilegram and export WinUI 2.1 ARM dependency
         shell: pwsh
