@@ -117,18 +117,7 @@ jobs:
           $toolset = "$env:TARGET_TOOLSET"
           $strip = "${{ inputs.strip_bloat }}" -eq "true"
 
-          # Dump Constants csproj rules + background task files for verification
-          $diag = @("=== Constants in Khoilegram.csproj ===")
-          $diag += (Select-String -Path "src\Khoilegram\Khoilegram.csproj" -Pattern "Constants").Line
-          foreach ($bf in @("src\Khoilegram\Common\Toast.cs", "src\Khoilegram\Common\BackgroundSync.cs")) {
-            if (Test-Path $bf) {
-              $diag += "=== $bf ==="
-              $diag += Get-Content $bf
-            }
-          }
-          $diag | Set-Content out\bg-and-constants.txt -Encoding UTF8
-
-          # Optional: write Constants.Secret.cs if GitHub Secrets are configured
+          # Write Constants.Secret.cs if GitHub Secrets are configured
           if ($env:TG_API_ID -and $env:TG_API_HASH) {
             $secretCs = @"
           namespace Khoilegram
@@ -146,6 +135,9 @@ jobs:
           }
           "@
             Set-Content "src\Khoilegram\Constants.Secret.cs" $secretCs -Encoding UTF8
+            "Constants.Secret.cs: generated from GitHub Secrets" | Tee-Object -Append out\env-info.txt
+          } else {
+            "Constants.Secret.cs: NOT generated (add TG_API_ID & TG_API_HASH secrets to package APPX)" | Tee-Object -Append out\env-info.txt
           }
 
           # Fix libopusfile include directories
@@ -232,31 +224,50 @@ jobs:
             }
           }
 
-          # Replace 15063-only TiledBrush (XamlCompositionBrushBase) with 14393-safe SolidColorBrush
+          # Remove 15063-only TiledBrush (XamlCompositionBrushBase) dependency & replace callers with ImageBrush/null
           $tiledCs = @'
           using System;
-          using Windows.UI;
-          using Windows.UI.Xaml.Media;
 
           namespace Khoilegram.Controls.Brushes
           {
-              public class TiledBrush : SolidColorBrush
+              public class TiledBrush
               {
                   public Uri Source { get; set; }
                   public object SvgSource { get; set; }
-
-                  public TiledBrush() : base(Colors.Transparent) { }
-                  public TiledBrush(int width, int height) : base(Colors.Transparent) { }
+                  public TiledBrush() { }
+                  public TiledBrush(int width, int height) { }
               }
           }
           '@
           Set-Content "src\Khoilegram\Controls\Brushes\TiledBrush.cs" $tiledCs -Encoding UTF8
 
+          $cbpCs = "src\Khoilegram\Controls\Chats\ChatBackgroundPresenter.cs"
+          if (Test-Path $cbpCs) {
+            $raw = Get-Content $cbpCs -Raw
+            $upd = $raw -replace 'new TiledBrush\s*\{\s*Source\s*=\s*new Uri\("([^"]+)"\)\s*\}', 'new ImageBrush { ImageSource = new BitmapImage(new Uri("$1")), AlignmentX = AlignmentX.Center, AlignmentY = AlignmentY.Center, Stretch = Stretch.UniformToFill }'
+            $upd = [regex]::Replace($upd, 'new TiledBrush\s*\{\s*SvgSource\s*=\s*[^}]+\}', 'null')
+            Set-Content $cbpCs $upd -Encoding UTF8 -NoNewline
+          }
+
+          $bgXaml = "src\Khoilegram\Views\BackgroundPage.xaml"
+          if (Test-Path $bgXaml) {
+            $raw = Get-Content $bgXaml -Raw
+            $upd = $raw -replace '<brushes:TiledBrush\s+Source="([^"]+)"\s*/>', '<ImageBrush ImageSource="$1" Stretch="UniformToFill"/>'
+            Set-Content $bgXaml $upd -Encoding UTF8 -NoNewline
+          }
+
+          $bgCs = "src\Khoilegram\Views\BackgroundPage.xaml.cs"
+          if (Test-Path $bgCs) {
+            $raw = Get-Content $bgCs -Raw
+            $upd = [regex]::Replace($raw, 'new TiledBrush\s*\{\s*SvgSource\s*=\s*[^}]+\}', 'null')
+            Set-Content $bgCs $upd -Encoding UTF8 -NoNewline
+          }
+
           # Replace 15063-only LoadedImageSurface in PlaceholderHelper.cs
           $phCs = "src\Khoilegram\Common\PlaceholderHelper.cs"
           if (Test-Path $phCs) {
             $raw = Get-Content $phCs -Raw
-            $upd = [regex]::Replace($raw, '(?s)public static LoadedImageSurface GetVectorSurface\(IProtoService protoService, File file, Color foreground\).*?private static string GetSvgXml', "public static object GetVectorSurface(IProtoService protoService, File file, Color foreground)`r`n        {`r`n            return null;`r`n        }`r`n`r`n        private static string GetSvgXml")
+            $upd = [regex]::Replace($raw, '(?s)public static LoadedImageSurface GetVectorSurface\(IProtoService protoService, File file, Color foreground\).*?private static string GetSvgXml', "public static object GetVectorSurface(IProtoService protoService, File file, Color foreground) { return null; }`r`n`r`n        private static string GetSvgXml")
             Set-Content $phCs $upd -Encoding UTF8 -NoNewline
           }
 
@@ -306,6 +317,22 @@ jobs:
           }
           '@
           Set-Content "src\Khoilegram\WinUI21CompatStub.cs" $winuiStub -Encoding UTF8
+
+          # No-op background notification / periodic sync registration when stripping bloat
+          if ($strip) {
+            $toastCs = "src\Khoilegram\Common\Toast.cs"
+            if (Test-Path $toastCs) {
+              $raw = Get-Content $toastCs -Raw
+              $upd = [regex]::Replace($raw, '(?s)public static async Task<bool> RegisterBackgroundTasks\(\).*?(?=private static bool IsBackgroundAccessAllowed)', "public static Task<bool> RegisterBackgroundTasks() { return Task.FromResult(false); }`r`n`r`n        ")
+              Set-Content $toastCs $upd -Encoding UTF8 -NoNewline
+            }
+            $bgSyncCs = "src\Khoilegram\Common\BackgroundSync.cs"
+            if (Test-Path $bgSyncCs) {
+              $raw = Get-Content $bgSyncCs -Raw
+              $upd = [regex]::Replace($raw, '(?s)public static void UpdateRegistration\(\).*?(?=private static int _databaseLocked;)', "public static void UpdateRegistration() { }`r`n`r`n        ")
+              Set-Content $bgSyncCs $upd -Encoding UTF8 -NoNewline
+            }
+          }
 
           # Update Khoilegram.csproj: WinUI -> 2.1.190606001, add WinUI21CompatStub.cs, strip Tasks/AppCenter
           $csprojPath = "src\Khoilegram\Khoilegram.csproj"
@@ -426,6 +453,7 @@ jobs:
             "/p:UseModernTdlib=true",
             "/p:UseModernTgCalls=false",
             "/p:AppxBundle=Never",
+            "/p:GenerateAppxPackageOnBuild=true",
             "/p:UapAppxPackageBuildMode=SideloadOnly",
             "/p:AppxPackageSigningEnabled=true",
             "/p:PackageCertificateKeyFile=$env:CERT_PFX",
