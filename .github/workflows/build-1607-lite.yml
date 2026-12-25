@@ -57,26 +57,52 @@ jobs:
         shell: pwsh
         run: |
           $rel = Invoke-RestMethod "https://api.github.com/repos/ZuneTracks/UnigramMobileUWP/releases/tags/tdlib-1.8.66-uwp-arm-1"
-          $asset = $rel.assets | Where-Object { $_.name -match '\.zip$' } | Select-Object -First 1
-          if (-not $asset) { throw "Could not find zip asset in tdlib-1.8.66-uwp-arm-1 release." }
+          Write-Host "Release assets: $($rel.assets.name -join ', ')"
+          $asset = $rel.assets | Where-Object { $_.name -match '\.(vsix|zip)$' } | Select-Object -First 1
+          if (-not $asset) { throw "No .vsix or .zip asset found in tdlib-1.8.66-uwp-arm-1." }
 
-          $zipPath = Join-Path $env:RUNNER_TEMP $asset.name
-          $extractDir = Join-Path $env:RUNNER_TEMP "tdlib-arm"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
-          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $pkgPath = Join-Path $env:RUNNER_TEMP $asset.name
+          $extractDir = Join-Path $env:RUNNER_TEMP "tdlib-arm-raw"
+          $stagedDir = Join-Path $env:RUNNER_TEMP "tdlib-arm-flat"
+          New-Item -ItemType Directory -Force -Path $extractDir, $stagedDir | Out-Null
 
-          $winmd = Get-ChildItem $extractDir -Recurse -Filter "Telegram.Td.winmd" | Select-Object -First 1
-          if (-not $winmd) { throw "Telegram.Td.winmd not found after extraction." }
-          $tdlibRoot = $winmd.DirectoryName
-          "TDLIB_ROOT=$tdlibRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "TDLIB_ROOT=$tdlibRoot"
-          Get-ChildItem $tdlibRoot | Select-Object Name, Length | Out-File out\tdlib-files.txt
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $pkgPath
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($pkgPath, $extractDir)
+
+          $allFiles = Get-ChildItem $extractDir -Recurse -File
+          $allFiles | Select-Object FullName, Length | Out-File out\tdlib-files.txt
+
+          $needed = @(
+            "Telegram.Td.winmd",
+            "Telegram.Td.dll",
+            "Telegram.Td.pri",
+            "libcrypto-3-arm.dll",
+            "libssl-3-arm.dll",
+            "z.dll",
+            "TdlibBuildManifest.txt"
+          )
+          foreach ($name in $needed) {
+            $match = $allFiles | Where-Object { $_.Name -eq $name -and $_.FullName -notmatch '\\Debug\\' } | Select-Object -First 1
+            if (-not $match) {
+              $match = $allFiles | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+            }
+            if ($match) {
+              Copy-Item $match.FullName -Destination (Join-Path $stagedDir $name) -Force
+              Write-Host "[Staged] $name <- $($match.FullName)"
+            } else {
+              Write-Warning "[Missing in VSIX] $name"
+            }
+          }
+
+          "TDLIB_ROOT=$stagedDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Get-ChildItem $stagedDir | Select-Object Name, Length | Out-File -Append out\tdlib-files.txt
 
           $dumpbin = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\2022" -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
           if ($dumpbin) {
             $report = @()
-            Get-ChildItem $tdlibRoot -Filter "*.dll" | ForEach-Object {
+            Get-ChildItem $stagedDir -Filter "*.dll" | ForEach-Object {
               $report += "=== $($_.Name) ==="
               $report += (& $dumpbin.FullName /imports $_.FullName | Select-String -Pattern "api-ms-win-|KERNEL32|ucrtbase|VCRUNTIME|SetThreadDescription|RoGet|CreateFile2|GetSystemTime").Line
             }
