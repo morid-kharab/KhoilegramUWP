@@ -69,7 +69,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path src\packages | Out-Null
           Get-ChildItem src -Recurse -Filter "packages.config" | ForEach-Object {
-            Write-Host "Restoring $($_.FullName) -> src\packages"
             & nuget restore $_.FullName -PackagesDirectory src\packages -NonInteractive
           }
 
@@ -107,7 +106,7 @@ jobs:
           }
           "TDLIB_ROOT=$stagedDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Patch projects for 1607, downgrade WinUI to 2.1, fix C++ includes, and strip bloat
+      - name: Patch projects for 1607, WinUI 2.1, TeachingTip, and strip bloat
         shell: pwsh
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
@@ -138,33 +137,28 @@ jobs:
             Set-Content "src\Khoilegram\Constants.Secret.cs" $secretCs -Encoding UTF8
           }
 
-          # Dump snippets for 15063-only APIs and libopusfile.vcxproj in case we need to patch them next
-          $dump = @()
-          foreach ($f in @(
-            "src\Libraries\libopusfile\libopusfile.vcxproj",
-            "src\Khoilegram\Common\Extensions.cs",
-            "src\Khoilegram\Themes\TeachingTip.xaml",
-            "src\Khoilegram\Controls\Brushes\TiledBrush.cs",
-            "src\Khoilegram\Controls\Chats\ChatListView.cs",
-            "src\Khoilegram\Common\PlaceholderHelper.cs"
-          )) {
-            if (Test-Path $f) {
-              $dump += "================ $f ================"
-              $lines = Get-Content $f
-              if ($f -like "*PlaceholderHelper.cs") {
-                $dump += $lines[420..([Math]::Min($lines.Count - 1, 470))]
-              } elseif ($f -like "*Extensions.cs") {
-                $dump += $lines[60..([Math]::Min($lines.Count - 1, 130))]
-              } elseif ($f -like "*ChatListView.cs") {
-                $dump += $lines[0..([Math]::Min($lines.Count - 1, 60))]
-              } else {
-                $dump += $lines
-              }
+          # Dump Numerics targets from Khoilegram.csproj + all 15063 API callers
+          $csprojLines = Get-Content "src\Khoilegram\Khoilegram.csproj"
+          $numReport = @("=== Khoilegram.csproj Numerics / 15063 references ===")
+          for ($i = 0; $i -lt $csprojLines.Count; $i++) {
+            if ($csprojLines[$i] -match 'Numerics|15063') {
+              $numReport += "$($i+1): $($csprojLines[$i])"
             }
           }
-          $dump | Set-Content out\snippets-to-patch.txt -Encoding UTF8
+          $numReport += "=== Khoilegram.csproj lines 2920-3030 ==="
+          $sIdx = [Math]::Max(0, 2919)
+          $eIdx = [Math]::Min($csprojLines.Count - 1, 3030)
+          for ($i = $sIdx; $i -le $eIdx; $i++) {
+            $numReport += "$($i+1): $($csprojLines[$i])"
+          }
+          $numReport | Set-Content out\numerics-targets.txt -Encoding UTF8
 
-          # Fix libopusfile include directories so ogg/ogg.h and opus.h resolve without SolutionDir
+          Get-ChildItem "src\Khoilegram" -Recurse -Include *.cs, *.xaml |
+            Select-String -Pattern 'TiledBrush|GetVectorSurface|GetReplySwipeIcon|XamlCompositionBrushBase|LoadedImageSurface' |
+            ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" } |
+            Set-Content out\15063-usages.txt -Encoding UTF8
+
+          # Fix libopusfile include directories
           $opusFileProj = "src\Libraries\libopusfile\libopusfile.vcxproj"
           if (Test-Path $opusFileProj) {
             $raw = Get-Content $opusFileProj -Raw
@@ -172,7 +166,7 @@ jobs:
             Set-Content $opusFileProj $raw -Encoding UTF8 -NoNewline
           }
 
-          # Retarget SDK versions and C++ PlatformToolset (v141 -> v143) across all projects
+          # Retarget SDK versions and C++ PlatformToolset (v141 -> v143)
           Get-ChildItem . -Recurse -Include *.csproj, *.vcxproj, *.props | ForEach-Object {
             $raw = Get-Content $_.FullName -Raw
             $upd = $raw -replace '<TargetPlatformMinVersion>[^<]+</TargetPlatformMinVersion>', "<TargetPlatformMinVersion>$minVer</TargetPlatformMinVersion>"
@@ -216,7 +210,38 @@ jobs:
             }
           }
 
-          # Update Khoilegram.csproj: downgrade Microsoft.UI.Xaml -> 2.1.190606001 (14393-compatible) and strip Tasks/AppCenter
+          # Neutralize WinUI 2.2+ TeachingTip.xaml and replace ShowTeachingTip with UWP Flyout
+          $tipXaml = "src\Khoilegram\Themes\TeachingTip.xaml"
+          if (Test-Path $tipXaml) {
+            Set-Content $tipXaml '<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" />' -Encoding UTF8
+          }
+          $extCs = "src\Khoilegram\Common\Extensions.cs"
+          if (Test-Path $extCs) {
+            $raw = Get-Content $extCs -Raw
+            $replacement = @'
+                  public static void ShowTeachingTip(this Window app, FrameworkElement target, FormattedText text, Microsoft.UI.Xaml.Controls.TeachingTipPlacementMode placement = Microsoft.UI.Xaml.Controls.TeachingTipPlacementMode.TopRight)
+                  {
+                      if (target == null) return;
+                      var label = new TextBlock { TextWrapping = TextWrapping.Wrap, MaxWidth = 280 };
+                      TextBlockHelper.SetFormattedText(label, text);
+                      var flyout = new Windows.UI.Xaml.Controls.Flyout { Content = label };
+                      flyout.ShowAt(target);
+                  }
+          '@
+            $upd = [regex]::Replace($raw, '(?s)public static void ShowTeachingTip\(this Window app, FrameworkElement target, FormattedText text.*?tip\.IsOpen = true;\s*\}', $replacement)
+            Set-Content $extCs $upd -Encoding UTF8 -NoNewline
+          }
+
+          $winuiStub = @'
+          namespace Microsoft.UI.Xaml.Controls {
+              public enum TeachingTipPlacementMode {
+                  Auto, Top, Bottom, Left, Right, TopRight, TopLeft, BottomRight, BottomLeft, LeftTop, LeftBottom, RightTop, RightBottom, Center
+              }
+          }
+          '@
+          Set-Content "src\Khoilegram\WinUI21CompatStub.cs" $winuiStub -Encoding UTF8
+
+          # Update Khoilegram.csproj: WinUI -> 2.1.190606001, add WinUI21CompatStub.cs, strip Tasks/AppCenter
           $csprojPath = "src\Khoilegram\Khoilegram.csproj"
           [xml]$csproj = Get-Content $csprojPath -Raw
           $ns = New-Object System.Xml.XmlNamespaceManager($csproj.NameTable)
@@ -227,6 +252,13 @@ jobs:
             $verNode = $winuiRef.SelectSingleNode("msb:Version", $ns)
             if ($verNode) { $verNode.InnerText = "2.1.190606001" }
             elseif ($winuiRef.HasAttribute("Version")) { $winuiRef.SetAttribute("Version", "2.1.190606001") }
+          }
+
+          $compileGroup = $csproj.SelectSingleNode("//msb:ItemGroup[msb:Compile]", $ns)
+          if ($compileGroup) {
+            $wEl = $csproj.CreateElement("Compile", $csproj.DocumentElement.NamespaceURI)
+            $wEl.SetAttribute("Include", "WinUI21CompatStub.cs")
+            [void]$compileGroup.AppendChild($wEl)
           }
 
           if ($strip) {
@@ -255,7 +287,6 @@ jobs:
             foreach ($node in $csproj.SelectNodes("//msb:ProjectReference[contains(@Include,'Khoilegram.Native.Tasks')] | //msb:PackageReference[starts-with(@Include,'Microsoft.AppCenter')]", $ns)) {
               [void]$node.ParentNode.RemoveChild($node)
             }
-            $compileGroup = $csproj.SelectSingleNode("//msb:ItemGroup[msb:Compile]", $ns)
             if ($compileGroup) {
               $stubEl = $csproj.CreateElement("Compile", $csproj.DocumentElement.NamespaceURI)
               $stubEl.SetAttribute("Include", "AppCenterStub.cs")
@@ -277,13 +308,62 @@ jobs:
           Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
           "CERT_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Restore NuGet packages and resolve ARM System.Numerics.Vectors path
+        shell: pwsh
+        run: |
+          $solDir = (Resolve-Path "src").Path + "\"
+          & msbuild src\Khoilegram\Khoilegram.csproj `
+            /t:Restore `
+            /p:Configuration=Release `
+            /p:Platform=${{ inputs.platform }} `
+            /p:SolutionDir=$solDir `
+            /p:UseModernTdlib=true `
+            /p:UseModernTgCalls=false
+
+          $searchRoots = @(
+            (if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE ".nuget\packages" }),
+            "${env:ProgramFiles(x86)}\Microsoft SDKs\UWPNuGetPackages"
+          ) | Where-Object { Test-Path $_ }
+
+          $dlls = foreach ($r in $searchRoots) {
+            Get-ChildItem $r -Recurse -Filter "System.Numerics.Vectors.dll" -ErrorAction SilentlyContinue
+          }
+          "=== Found System.Numerics.Vectors.dll ===" | Out-File -Append out\numerics-targets.txt
+          $dlls.FullName | Out-File -Append out\numerics-targets.txt
+
+          # Pick best runtime and reference assemblies for ARM UWP
+          $runtimeDll = $dlls | Where-Object { $_.FullName -match 'win10-arm' -and $_.FullName -notmatch 'aot' -and $_.FullName -notmatch '\\ref\\' } | Select-Object -First 1
+          if (-not $runtimeDll) { $runtimeDll = $dlls | Where-Object { $_.FullName -match 'uap10|netcore50' -and $_.FullName -notmatch '\\ref\\' } | Select-Object -First 1 }
+          if (-not $runtimeDll) { $runtimeDll = $dlls | Where-Object { $_.FullName -match '4\.1\.1' -and $_.FullName -notmatch '\\ref\\' } | Select-Object -First 1 }
+          if (-not $runtimeDll) { $runtimeDll = $dlls | Where-Object { $_.FullName -notmatch '\\ref\\' } | Select-Object -First 1 }
+
+          $refDll = $dlls | Where-Object { $_.FullName -match '4\.1\.1' -and $_.FullName -match '\\ref\\' } | Select-Object -First 1
+          if (-not $refDll) { $refDll = $runtimeDll }
+
+          # Auto-detect the exact property name Khoilegram.csproj checks in its error message
+          $raw = Get-Content "src\Khoilegram\Khoilegram.csproj" -Raw
+          $extraProps = @()
+          if ($runtimeDll) {
+            "Selected Runtime DLL: $($runtimeDll.FullName)" | Tee-Object -Append out\env-info.txt
+            if ($raw -match 'The ARM UWP System\.Numerics\.Vectors runtime was not found at \$\(([^)]+)\)') {
+              $propName = $Matches[1]
+              $val = if ($raw -match [regex]::Escape("`$($propName)\System.Numerics.Vectors.dll")) { $runtimeDll.DirectoryName } else { $runtimeDll.FullName }
+              $extraProps += "/p:$propName=$val"
+              "Resolved $propName=$val" | Tee-Object -Append out\env-info.txt
+            }
+          }
+          if ($refDll -and $raw -match 'UwpNumericsReferenceRoot') {
+            $extraProps += "/p:UwpNumericsReferenceRoot=$($refDll.DirectoryName)"
+          }
+          $extraProps -join "`n" | Set-Content out\extra-msbuild-props.txt -Encoding UTF8
+
       - name: Build Khoilegram and export WinUI 2.1 ARM dependency
         shell: pwsh
         run: |
           $solDir = (Resolve-Path "src").Path + "\"
           $args = @(
             "src\Khoilegram\Khoilegram.csproj",
-            "/t:Restore,Build",
+            "/t:Build",
             "/p:Configuration=Release",
             "/p:Platform=${{ inputs.platform }}",
             "/p:SolutionDir=$solDir",
@@ -301,11 +381,14 @@ jobs:
             $args += "/p:ModernTdlibPrebuilt=true"
             $args += "/p:ModernTdlibRoot=$env:TDLIB_ROOT"
           }
+          if (Test-Path out\extra-msbuild-props.txt) {
+            $args += (Get-Content out\extra-msbuild-props.txt | Where-Object { $_ -and $_.Trim() -ne '' })
+          }
+
           & msbuild @args
           $code = $LASTEXITCODE
           "MSBuild Exit Code: $code" | Tee-Object -Append out\env-info.txt
 
-          # Copy Microsoft.UI.Xaml 2.1 ARM framework appx into out\ for sideloading on 1607
           $nugetRoot = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE ".nuget\packages" }
           $winuiAppx = Get-ChildItem (Join-Path $nugetRoot "microsoft.ui.xaml\2.1.190606001") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match '\\arm\\' -and $_.FullName -match 'Release' } | Select-Object -First 1
