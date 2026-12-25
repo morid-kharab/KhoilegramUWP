@@ -446,7 +446,7 @@ jobs:
           "CERT_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "Generated Cert Thumbprint: $($cert.Thumbprint)" | Tee-Object -Append out\env-info.txt
 
-      - name: Restore NuGet packages and resolve UWP Numerics paths
+      - name: Restore NuGet packages, inject WinUI 2.1 PackageDependency, and resolve Numerics paths
         shell: pwsh
         run: |
           $solDir = (Resolve-Path "src").Path + "\"
@@ -461,6 +461,43 @@ jobs:
 
           $nugetRoot = Join-Path $env:USERPROFILE ".nuget\packages"
           if ($env:NUGET_PACKAGES) { $nugetRoot = $env:NUGET_PACKAGES }
+
+          # Explicitly inject Microsoft.UI.Xaml.2.1 PackageDependency into Package.appxmanifest (fixes WinUI 2.1 .NET Native bug)
+          $platPattern = if ("${{ inputs.platform }}" -eq "ARM") { '\\arm\\' } else { '\\x64\\' }
+          $winuiAppx = Get-ChildItem (Join-Path $nugetRoot "microsoft.ui.xaml\2.1.190606001") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match $platPattern -and $_.FullName -match 'Release' } | Select-Object -First 1
+          if ($winuiAppx) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($winuiAppx.FullName)
+            try {
+              $entry = $zip.Entries | Where-Object { $_.FullName -ieq "AppxManifest.xml" } | Select-Object -First 1
+              $reader = New-Object System.IO.StreamReader($entry.Open())
+              [xml]$wManifest = $reader.ReadToEnd()
+              $reader.Close()
+            } finally {
+              $zip.Dispose()
+            }
+
+            $wName = $wManifest.Package.Identity.Name
+            $wVer = $wManifest.Package.Identity.Version
+            $wPub = $wManifest.Package.Identity.Publisher
+
+            $appManifestPath = (Resolve-Path "src\Khoilegram\Package.appxmanifest").Path
+            [xml]$appManifest = Get-Content $appManifestPath -Raw
+            $mNs = $appManifest.DocumentElement.NamespaceURI
+            $deps = $appManifest.SelectSingleNode("//*[local-name()='Dependencies']")
+            $existing = $deps.SelectSingleNode("*[local-name()='PackageDependency' and @Name='$wName']")
+            if (-not $existing) {
+              $pd = $appManifest.CreateElement("PackageDependency", $mNs)
+              $pd.SetAttribute("Name", $wName)
+              $pd.SetAttribute("MinVersion", $wVer)
+              $pd.SetAttribute("Publisher", $wPub)
+              [void]$deps.AppendChild($pd)
+              $appManifest.Save($appManifestPath)
+              "Injected PackageDependency: $wName $wVer ($wPub)" | Tee-Object -Append out\env-info.txt
+            }
+            "WINUI_APPX=$($winuiAppx.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
 
           $refRoot = Join-Path $nugetRoot "microsoft.netcore.universalwindowsplatform\6.2.10\ref\uap10.0.15138"
           $rtRoot = Join-Path $nugetRoot "runtime.win10-arm-aot.microsoft.netcore.universalwindowsplatform\6.2.10\runtimes\win10-arm-aot\lib\uap10.0.15138"
@@ -516,11 +553,18 @@ jobs:
           $code = $LASTEXITCODE
           "MSBuild Exit Code: $code" | Tee-Object -Append out\env-info.txt
 
-          $winuiAppx = Get-ChildItem (Join-Path $env:NUGET_ROOT "microsoft.ui.xaml\2.1.190606001") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\arm\\' -and $_.FullName -match 'Release' } | Select-Object -First 1
-          if ($winuiAppx) {
-            Copy-Item $winuiAppx.FullName -Destination "out\$($winuiAppx.Name)" -Force
-            "WinUI 2.1 Appx exported: $($winuiAppx.Name)" | Tee-Object -Append out\env-info.txt
+          if ($env:WINUI_APPX -and (Test-Path $env:WINUI_APPX)) {
+            $wFileName = Split-Path $env:WINUI_APPX -Leaf
+            Copy-Item $env:WINUI_APPX -Destination "out\$wFileName" -Force
+            Get-ChildItem "src\Khoilegram\AppPackages" -Recurse -Directory -Filter "${{ inputs.platform }}" -ErrorAction SilentlyContinue | ForEach-Object {
+              Copy-Item $env:WINUI_APPX -Destination (Join-Path $_.FullName $wFileName) -Force
+            }
+            "WinUI 2.1 Appx exported: $wFileName" | Tee-Object -Append out\env-info.txt
+          }
+
+          $builtManifest = "src\Khoilegram\bin\${{ inputs.platform }}\Release\AppxManifest.xml"
+          if (Test-Path $builtManifest) {
+            Copy-Item $builtManifest -Destination "out\final-AppxManifest.xml" -Force
           }
 
           if ($code -ne 0) {
