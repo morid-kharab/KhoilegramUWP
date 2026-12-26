@@ -132,8 +132,6 @@ jobs:
         run: |
           $script:lazyCount = 0
           $script:attrStripCount = 0
-          $audit = New-Object System.Text.StringBuilder
-          $defaultStyleRefs = New-Object System.Collections.Generic.HashSet[string]
 
           Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml" | ForEach-Object {
             $raw = Get-Content $_.FullName -Raw
@@ -209,45 +207,12 @@ jobs:
               -replace 'SystemControlAccentAcrylicElementAccentMediumHighBrush', 'SystemControlBackgroundAccentBrush' `
               -replace 'SystemControlChromeMediumAcrylicElementMediumBrush', 'SystemControlBackgroundChromeMediumBrush'
 
-            foreach ($rm in [regex]::Matches($upd, '\{(StaticResource|ThemeResource)\s+(Default[A-Za-z0-9]+Style|AccentButtonStyle)\}')) {
-              [void]$defaultStyleRefs.Add($rm.Groups[2].Value)
-            }
-
             if ($upd -ne $raw) {
               Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
             }
           }
           "Converted x:Load='False' to x:DeferLoadStrategy='Lazy': $script:lazyCount" | Tee-Object -Append out\env-info.txt
           "Stripped post-14393 XAML attributes: $script:attrStripCount" | Tee-Object -Append out\env-info.txt
-
-          [void]$audit.AppendLine("=== Referenced Default*Style / AccentButtonStyle keys ===")
-          foreach ($k in ($defaultStyleRefs | Sort-Object)) { [void]$audit.AppendLine($k) }
-
-          $genXaml = "src\Khoilegram\Themes\Generic.xaml"
-          if (Test-Path $genXaml) {
-            $genRaw = Get-Content $genXaml -Raw
-            [void]$audit.AppendLine("`r`n=== Generic.xaml BasedOn Default*Style ===")
-            foreach ($sm in [regex]::Matches($genRaw, '(?s)<Style\b[^>]*BasedOn="\{StaticResource\s+Default([A-Za-z0-9]+)Style\}"[^>]*>.*?</Style>')) {
-              $block = $sm.Value
-              $baseCtrl = $sm.Groups[1].Value
-              $hasTemplate = $block -match 'Property="Template"'
-              $ttMatch = [regex]::Match($block, 'TargetType="([^"]+)"')
-              $tt = if ($ttMatch.Success) { $ttMatch.Groups[1].Value } else { "(unknown)" }
-              [void]$audit.AppendLine("TargetType=$tt | BasedOn=Default${baseCtrl}Style | HasTemplate=$hasTemplate")
-              if (-not $hasTemplate -and $tt -match ':([A-Za-z0-9_]+)$') {
-                $subName = $Matches[1]
-                Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.cs" | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object {
-                  $csRaw = Get-Content $_.FullName -Raw
-                  if ($csRaw -match "DefaultStyleKey\s*=\s*typeof\(\s*$subName\s*\)") {
-                    $csUpd = $csRaw -replace "DefaultStyleKey\s*=\s*typeof\(\s*$subName\s*\)", "DefaultStyleKey = typeof($baseCtrl)"
-                    Set-Content $_.FullName $csUpd -Encoding UTF8 -NoNewline
-                    [void]$audit.AppendLine("  -> Patched DefaultStyleKey in $($_.Name): $subName -> $baseCtrl")
-                  }
-                }
-              }
-            }
-          }
-          Set-Content "out\xaml-audit.txt" $audit.ToString() -Encoding UTF8
 
           $compatXaml = @'
           <ResourceDictionary
@@ -303,17 +268,70 @@ jobs:
                   <Setter Property="Background" Value="{ThemeResource SystemControlBackgroundAccentBrush}" />
                   <Setter Property="Foreground" Value="White" />
                   <Setter Property="BorderBrush" Value="{ThemeResource SystemControlBackgroundAccentBrush}" />
+                  <Setter Property="Padding" Value="8,4,8,4" />
+                  <Setter Property="MinHeight" Value="32" />
               </Style>
 
-              <Style x:Key="DefaultTextBoxStyle" TargetType="TextBox" />
-              <Style x:Key="DefaultPasswordBoxStyle" TargetType="PasswordBox" />
-              <Style x:Key="DefaultRichEditBoxStyle" TargetType="RichEditBox" />
+              <Style x:Key="DefaultTextBoxStyle" TargetType="TextBox">
+                  <Setter Property="MinWidth" Value="64" />
+                  <Setter Property="MinHeight" Value="32" />
+                  <Setter Property="Foreground" Value="{ThemeResource SystemControlForegroundBaseHighBrush}" />
+                  <Setter Property="Background" Value="{ThemeResource SystemControlBackgroundAltHighBrush}" />
+                  <Setter Property="BorderBrush" Value="{ThemeResource SystemControlForegroundBaseMediumLowBrush}" />
+                  <Setter Property="SelectionHighlightColor" Value="{ThemeResource SystemControlHighlightAccentBrush}" />
+                  <Setter Property="BorderThickness" Value="2" />
+                  <Setter Property="FontSize" Value="15" />
+                  <Setter Property="Padding" Value="10,4,6,5" />
+                  <Setter Property="ScrollViewer.HorizontalScrollMode" Value="Auto" />
+                  <Setter Property="ScrollViewer.VerticalScrollMode" Value="Auto" />
+                  <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Hidden" />
+                  <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Hidden" />
+              </Style>
+
+              <Style x:Key="DefaultPasswordBoxStyle" TargetType="PasswordBox">
+                  <Setter Property="MinWidth" Value="64" />
+                  <Setter Property="MinHeight" Value="32" />
+                  <Setter Property="Foreground" Value="{ThemeResource SystemControlForegroundBaseHighBrush}" />
+                  <Setter Property="Background" Value="{ThemeResource SystemControlBackgroundAltHighBrush}" />
+                  <Setter Property="BorderBrush" Value="{ThemeResource SystemControlForegroundBaseMediumLowBrush}" />
+                  <Setter Property="SelectionHighlightColor" Value="{ThemeResource SystemControlHighlightAccentBrush}" />
+                  <Setter Property="BorderThickness" Value="2" />
+                  <Setter Property="FontSize" Value="15" />
+                  <Setter Property="Padding" Value="10,4,6,5" />
+              </Style>
+
+              <Style x:Key="DefaultRichEditBoxStyle" TargetType="RichEditBox">
+                  <Setter Property="MinWidth" Value="64" />
+                  <Setter Property="MinHeight" Value="32" />
+                  <Setter Property="Foreground" Value="{ThemeResource SystemControlForegroundBaseHighBrush}" />
+                  <Setter Property="Background" Value="{ThemeResource SystemControlBackgroundAltHighBrush}" />
+                  <Setter Property="BorderBrush" Value="{ThemeResource SystemControlForegroundBaseMediumLowBrush}" />
+                  <Setter Property="SelectionHighlightColor" Value="{ThemeResource SystemControlHighlightAccentBrush}" />
+                  <Setter Property="BorderThickness" Value="2" />
+                  <Setter Property="FontSize" Value="15" />
+                  <Setter Property="Padding" Value="10,4,6,5" />
+              </Style>
+
+              <Style x:Key="DefaultCheckBoxStyle" TargetType="CheckBox">
+                  <Setter Property="Foreground" Value="{ThemeResource SystemControlForegroundBaseHighBrush}" />
+                  <Setter Property="Padding" Value="8,5,0,0" />
+                  <Setter Property="HorizontalAlignment" Value="Left" />
+                  <Setter Property="VerticalAlignment" Value="Center" />
+                  <Setter Property="MinWidth" Value="120" />
+              </Style>
+
+              <Style x:Key="DefaultListViewItemStyle" TargetType="ListViewItem">
+                  <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                  <Setter Property="VerticalContentAlignment" Value="Center" />
+                  <Setter Property="MinHeight" Value="44" />
+                  <Setter Property="Padding" Value="12,0,12,0" />
+              </Style>
+
               <Style x:Key="DefaultAutoSuggestBoxStyle" TargetType="AutoSuggestBox" />
               <Style x:Key="DefaultButtonStyle" TargetType="Button" />
               <Style x:Key="DefaultToggleButtonStyle" TargetType="ToggleButton" />
               <Style x:Key="DefaultRepeatButtonStyle" TargetType="RepeatButton" />
               <Style x:Key="DefaultHyperlinkButtonStyle" TargetType="HyperlinkButton" />
-              <Style x:Key="DefaultCheckBoxStyle" TargetType="CheckBox" />
               <Style x:Key="DefaultRadioButtonStyle" TargetType="RadioButton" />
               <Style x:Key="DefaultComboBoxStyle" TargetType="ComboBox" />
               <Style x:Key="DefaultComboBoxItemStyle" TargetType="ComboBoxItem" />
@@ -534,13 +552,43 @@ jobs:
             Set-Content $extCs $upd -Encoding UTF8 -NoNewline
           }
 
-          Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.cs" | ForEach-Object {
+          # Replace 15063+ Window.Current.Compositor, ElementCompositionPreview implicit/translation APIs, and UnloadObject() globally
+          $csAudit = New-Object System.Text.StringBuilder
+          $compCount = 0
+          $ecpCount = 0
+          Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.cs" | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object {
             $raw = Get-Content $_.FullName -Raw
-            if ($raw -match '\bUnloadObject\s*\(') {
-              $upd = [regex]::Replace($raw, '(?:\bthis\.)?\bUnloadObject\s*\(', 'Khoilegram.Compat1607.UnloadObject(')
+            $upd = $raw
+
+            if ($upd -match '(?:Windows\.UI\.Xaml\.)?Window\.Current\??\.Compositor\b') {
+              $compCount++
+              [void]$csAudit.AppendLine("Patched Window.Current.Compositor: $($_.Name)")
+              $upd = [regex]::Replace($upd, '(?<![A-Za-z0-9_])(?:Windows\.UI\.Xaml\.)?Window\.Current\??\.Compositor\b', 'Khoilegram.Compat1607.GetCompositor()')
+            }
+
+            if ($upd -match 'ElementCompositionPreview\.(SetImplicitShowAnimation|SetImplicitHideAnimation|SetIsTranslationEnabled)\s*\(') {
+              $ecpCount++
+              [void]$csAudit.AppendLine("Patched ElementCompositionPreview 15063 API: $($_.Name)")
+              $upd = [regex]::Replace($upd, '(?:Windows\.UI\.Xaml\.Hosting\.)?ElementCompositionPreview\.(SetImplicitShowAnimation|SetImplicitHideAnimation|SetIsTranslationEnabled)\s*\(', 'Khoilegram.Compat1607.$1(')
+            }
+
+            if ($upd -match '\bUnloadObject\s*\(') {
+              $upd = [regex]::Replace($upd, '(?:\bthis\.)?\bUnloadObject\s*\(', 'Khoilegram.Compat1607.UnloadObject(')
+            }
+
+            if ($upd -ne $raw) {
               Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
             }
           }
+          "Patched Window.Current.Compositor files: $compCount" | Tee-Object -Append out\env-info.txt
+          "Patched ElementCompositionPreview 15063 files: $ecpCount" | Tee-Object -Append out\env-info.txt
+
+          $signInCs = "src\Khoilegram\Views\SignIn\SignInPage.xaml.cs"
+          if (Test-Path $signInCs) {
+            [void]$csAudit.AppendLine("`r`n=== SignInPage.xaml.cs (patched) ===")
+            [void]$csAudit.AppendLine((Get-Content $signInCs -Raw))
+          }
+          Set-Content "out\cs-1607-audit.txt" $csAudit.ToString() -Encoding UTF8
 
           if ($crashLog) {
             $wrapCount = 0
@@ -570,6 +618,18 @@ jobs:
                           el.Visibility = Windows.UI.Xaml.Visibility.Collapsed;
                       }
                   }
+
+                  public static Windows.UI.Composition.Compositor GetCompositor(Windows.UI.Xaml.Window w = null) {
+                      var win = w ?? Windows.UI.Xaml.Window.Current;
+                      if (win != null && win.Content != null) {
+                          return Windows.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(win.Content).Compositor;
+                      }
+                      return Windows.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(new Windows.UI.Xaml.Controls.Border()).Compositor;
+                  }
+
+                  public static void SetImplicitShowAnimation(Windows.UI.Xaml.UIElement element, object animation) { }
+                  public static void SetImplicitHideAnimation(Windows.UI.Xaml.UIElement element, object animation) { }
+                  public static void SetIsTranslationEnabled(Windows.UI.Xaml.UIElement element, bool value) { }
               }
           }
           '@
