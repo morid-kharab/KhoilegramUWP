@@ -19,7 +19,7 @@ on:
         type: boolean
         default: true
       enable_crash_log:
-        description: "Log exact failing .xaml.cs filename and HRESULT to LocalState\\crash-1607.txt"
+        description: "Log exact failing .xaml.cs filename and HRESULT to LocalState\\crash-1607.txt and push-diagnostics.txt"
         type: boolean
         default: true
       allow_boot_test_without_api_keys:
@@ -132,11 +132,49 @@ jobs:
         run: |
           $script:lazyCount = 0
           $script:attrStripCount = 0
+          $script:menuIconStripCount = 0
+          $script:acrylicFixCount = 0
+          $script:elemStripCount = 0
+          $report = New-Object System.Text.StringBuilder
+          $muxcTags = New-Object System.Collections.Generic.HashSet[string]
+
+          # Neutralize WinUI 2.2+ TeachingTip.xaml before scanning
+          $tipXaml = "src\Khoilegram\Themes\TeachingTip.xaml"
+          if (Test-Path $tipXaml) {
+            Set-Content $tipXaml '<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" />' -Encoding UTF8
+          }
+
+          # Swap WinUI 2.4-only muxc:ProgressRing to built-in UWP ProgressRing
+          foreach ($xf in @("src\Khoilegram\Controls\Drawers\AnimationDrawer.xaml", "src\Khoilegram\Views\Chats\ChatStatisticsPage.xaml")) {
+            if (Test-Path $xf) {
+              $raw = Get-Content $xf -Raw
+              $upd = $raw -replace '<muxc:ProgressRing', '<ProgressRing' -replace '</muxc:ProgressRing>', '</ProgressRing>'
+              Set-Content $xf $upd -Encoding UTF8 -NoNewline
+            }
+          }
+
+          # Remove empty BasedOn Default*BoxStyle overrides in Generic.xaml so subclasses keep native 14393 TextBox/RichEditBox templates
+          $genXaml = "src\Khoilegram\Themes\Generic.xaml"
+          if (Test-Path $genXaml) {
+            $genRaw = Get-Content $genXaml -Raw
+            $genUpd = [regex]::Replace($genRaw, '(?m)^[ \t]*<Style\s+TargetType="local:(?:PhoneTextBox|ColorTextBox|PrefixTextBox|FormattedTextBox)"[^>]*/>\r?\n?', '')
+            $cpCs = Get-ChildItem "src\Khoilegram" -Recurse -Filter "ContentPopup.cs" | Select-Object -First 1
+            $cpHasClose = $cpCs -and ((Get-Content $cpCs.FullName -Raw) -match 'CloseButtonTextProperty')
+            if (-not $cpHasClose) {
+              $genUpd = $genUpd -replace '\s*Content="\{TemplateBinding CloseButtonText\}"', '' -replace '\s*Style="\{TemplateBinding CloseButtonStyle\}"', ''
+            }
+            if ($genUpd -ne $genRaw) {
+              Set-Content $genXaml $genUpd -Encoding UTF8 -NoNewline
+              [void]$report.AppendLine("Patched Generic.xaml: removed empty Default*BoxStyle overrides (cpHasClose=$cpHasClose)")
+            }
+          }
 
           Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml" | ForEach-Object {
-            $raw = Get-Content $_.FullName -Raw
+            $file = $_
+            $raw = Get-Content $file.FullName -Raw
             $upd = $raw
 
+            # Resolve Conditional XAML namespaces for 14393 (UniversalApiContract v3)
             $nsMatches = [regex]::Matches($upd, 'xmlns:([A-Za-z0-9_]+)="[^"]*\?(IsApiContractPresent|IsApiContractNotPresent)\([^,]+,\s*(\d+)\)"')
             foreach ($m in $nsMatches) {
               $prefix = $m.Groups[1].Value
@@ -157,6 +195,7 @@ jobs:
               }
             }
 
+            # Convert x:Load="False" -> x:DeferLoadStrategy="Lazy"
             $upd = [regex]::Replace($upd, '(?i)<[^>]*\bx:Load="False"[^>]*>', {
               param($tagMatch)
               $t = $tagMatch.Value
@@ -168,7 +207,81 @@ jobs:
             })
             $upd = [regex]::Replace($upd, '(?i)\s+x:Load="[^"]*"', '')
 
-            foreach ($attr in @('XYFocusKeyboardNavigation', 'HighContrastAdjustment', 'SelectionHighlightColorWhenNotFocused')) {
+            # Strip 15063+ MenuFlyoutItem.Icon / ToggleMenuFlyoutItem.Icon / MenuFlyoutSubItem.Icon
+            $beforeMenu = $script:menuIconStripCount
+            $upd = [regex]::Replace($upd, '(?s)<(?:MenuFlyoutItem|ToggleMenuFlyoutItem|MenuFlyoutSubItem)\.Icon\b[^>]*>.*?</(?:MenuFlyoutItem|ToggleMenuFlyoutItem|MenuFlyoutSubItem)\.Icon>', {
+              param($m)
+              $script:menuIconStripCount++
+              return ''
+            })
+            $upd = [regex]::Replace($upd, '<(?:MenuFlyoutItem|ToggleMenuFlyoutItem|MenuFlyoutSubItem)\b[^>]*>', {
+              param($m)
+              if ($m.Value -match '\bIcon=') {
+                $script:menuIconStripCount++
+                return [regex]::Replace($m.Value, '\s+Icon="[^"]*"', '')
+              }
+              return $m.Value
+            })
+            if ($script:menuIconStripCount -gt $beforeMenu) {
+              [void]$report.AppendLine("Stripped MenuFlyout*.Icon ($($script:menuIconStripCount - $beforeMenu)): $($file.Name)")
+            }
+
+            # Strip 16299+ / 17763+ / 18362+ XAML property elements (KeyboardAccelerators, *Transition, Shadow)
+            $beforeElem = $script:elemStripCount
+            $upd = [regex]::Replace($upd, '(?s)<([A-Za-z0-9_:]+\.(?:KeyboardAccelerators|BackgroundTransition|OpacityTransition|TranslationTransition|RotationTransition|ScaleTransition|Shadow))\b[^>]*>.*?</\1>', {
+              param($m)
+              $script:elemStripCount++
+              return ''
+            })
+            $upd = [regex]::Replace($upd, '<ThemeShadow\b[^>]*/>', {
+              param($m)
+              $script:elemStripCount++
+              return ''
+            })
+            if ($script:elemStripCount -gt $beforeElem) {
+              [void]$report.AppendLine("Stripped post-14393 elements ($($script:elemStripCount - $beforeElem)): $($file.Name)")
+            }
+
+            # Replace 16299+ AcrylicBrush / RevealBackgroundBrush / RevealBorderBrush with SolidColorBrush
+            $beforeAcr = $script:acrylicFixCount
+            $upd = [regex]::Replace($upd, '<(?:AcrylicBrush|RevealBackgroundBrush|RevealBorderBrush)\b([^>]*)/>', {
+              param($m)
+              $script:acrylicFixCount++
+              $attrs = $m.Groups[1].Value
+              $keyAttr = ''
+              if ($attrs -match 'x:Key="([^"]+)"') { $keyAttr = " x:Key=`"$($Matches[1])`"" }
+              $color = '#FF202020'
+              if ($attrs -match 'FallbackColor="([^"]+)"') { $color = $Matches[1] }
+              elseif ($attrs -match 'TintColor="([^"]+)"') { $color = $Matches[1] }
+              elseif ($attrs -match '\bColor="([^"]+)"') { $color = $Matches[1] }
+              return "<SolidColorBrush$keyAttr Color=`"$color`" />"
+            })
+            $upd = [regex]::Replace($upd, '(?s)<(AcrylicBrush|RevealBackgroundBrush|RevealBorderBrush)\b([^>]*)>.*?</\1>', {
+              param($m)
+              $script:acrylicFixCount++
+              $attrs = $m.Groups[2].Value
+              $keyAttr = ''
+              if ($attrs -match 'x:Key="([^"]+)"') { $keyAttr = " x:Key=`"$($Matches[1])`"" }
+              $color = '#FF202020'
+              if ($attrs -match 'FallbackColor="([^"]+)"') { $color = $Matches[1] }
+              elseif ($attrs -match 'TintColor="([^"]+)"') { $color = $Matches[1] }
+              elseif ($attrs -match '\bColor="([^"]+)"') { $color = $Matches[1] }
+              return "<SolidColorBrush$keyAttr Color=`"$color`" />"
+            })
+            if ($script:acrylicFixCount -gt $beforeAcr) {
+              [void]$report.AppendLine("Replaced Acrylic/RevealBrush ($($script:acrylicFixCount - $beforeAcr)): $($file.Name)")
+            }
+
+            # Strip 15063+ / 16299+ / 17763+ / 18362+ attributes globally
+            foreach ($attr in @(
+              'XYFocusKeyboardNavigation', 'XYFocusUpNavigationStrategy', 'XYFocusDownNavigationStrategy',
+              'XYFocusLeftNavigationStrategy', 'XYFocusRightNavigationStrategy', 'HighContrastAdjustment',
+              'SelectionHighlightColorWhenNotFocused', 'AllowFocusWhenDisabled', 'TabFocusNavigation',
+              'KeyboardAcceleratorTextOverride', 'KeyboardAcceleratorPlacementMode', 'ShowAsMonochrome',
+              'ShouldConstrainToRootBounds', 'BackgroundSizing', 'CanBeScrollAnchor',
+              'DisabledFormattingAccelerators', 'SelectionFlyout', 'ProofingMenuFlyout',
+              'DefaultButton', 'Translation'
+            )) {
               if ($upd -match "\b$attr=") {
                 $script:attrStripCount++
                 $upd = [regex]::Replace($upd, "\s+$attr=`"[^`"]*`"", '')
@@ -202,17 +315,33 @@ jobs:
               return $m.Value
             })
 
+            # Replace 1709+ Acrylic system brush keys with 14393 solid brushes
             $upd = $upd `
+              -replace 'SystemControlAcrylicWindowMediumHighBrush', 'SystemControlBackgroundChromeMediumBrush' `
+              -replace 'SystemControlAcrylicElementMediumHighBrush', 'SystemControlBackgroundChromeMediumLowBrush' `
               -replace 'SystemControlChromeMediumLowAcrylicElementMediumBrush', 'SystemControlBackgroundChromeMediumLowBrush' `
               -replace 'SystemControlAccentAcrylicElementAccentMediumHighBrush', 'SystemControlBackgroundAccentBrush' `
               -replace 'SystemControlChromeMediumAcrylicElementMediumBrush', 'SystemControlBackgroundChromeMediumBrush'
 
+            # Audit any remaining WinUI (muxc/microsoft) elements
+            foreach ($mm in [regex]::Matches($upd, '<(?:muxc|microsoft):([A-Za-z0-9_\.]+)')) {
+              [void]$muxcTags.Add("$($file.Name): $($mm.Groups[1].Value)")
+            }
+
             if ($upd -ne $raw) {
-              Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
+              Set-Content $file.FullName $upd -Encoding UTF8 -NoNewline
             }
           }
+
           "Converted x:Load='False' to x:DeferLoadStrategy='Lazy': $script:lazyCount" | Tee-Object -Append out\env-info.txt
+          "Stripped MenuFlyout*.Icon occurrences: $script:menuIconStripCount" | Tee-Object -Append out\env-info.txt
+          "Replaced Acrylic/RevealBrush occurrences: $script:acrylicFixCount" | Tee-Object -Append out\env-info.txt
+          "Stripped post-14393 XAML elements: $script:elemStripCount" | Tee-Object -Append out\env-info.txt
           "Stripped post-14393 XAML attributes: $script:attrStripCount" | Tee-Object -Append out\env-info.txt
+
+          [void]$report.AppendLine("`r`n=== Remaining WinUI (muxc/microsoft) XAML tags ===")
+          foreach ($t in ($muxcTags | Sort-Object)) { [void]$report.AppendLine($t) }
+          Set-Content "out\xaml-1607-report.txt" $report.ToString() -Encoding UTF8
 
           $compatXaml = @'
           <ResourceDictionary
@@ -221,9 +350,16 @@ jobs:
 
               <ResourceDictionary.ThemeDictionaries>
                   <ResourceDictionary x:Key="Default">
+                      <StaticResource x:Key="SystemControlAcrylicWindowMediumHighBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlAcrylicElementMediumHighBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
                       <StaticResource x:Key="SystemControlChromeMediumLowAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
                       <StaticResource x:Key="SystemControlAccentAcrylicElementAccentMediumHighBrush" ResourceKey="SystemControlBackgroundAccentBrush" />
+                      <StaticResource x:Key="SystemControlAccentAcrylicWindowAccentMediumHighBrush" ResourceKey="SystemControlBackgroundAccentBrush" />
                       <StaticResource x:Key="SystemControlChromeMediumAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeHighAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeLowAcrylicElementBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlAltHighAcrylicElementBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlBaseLowAcrylicElementBrush" ResourceKey="SystemControlBackgroundBaseLowBrush" />
                       <StaticResource x:Key="SystemControlAcrylicElementBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
                       <StaticResource x:Key="SystemControlAcrylicWindowBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
                       <StaticResource x:Key="SystemControlChromeHighAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
@@ -234,9 +370,16 @@ jobs:
                       <StaticResource x:Key="SystemControlBaseLowAcrylicWindowBrush" ResourceKey="SystemControlBackgroundBaseLowBrush" />
                   </ResourceDictionary>
                   <ResourceDictionary x:Key="Light">
+                      <StaticResource x:Key="SystemControlAcrylicWindowMediumHighBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlAcrylicElementMediumHighBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
                       <StaticResource x:Key="SystemControlChromeMediumLowAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
                       <StaticResource x:Key="SystemControlAccentAcrylicElementAccentMediumHighBrush" ResourceKey="SystemControlBackgroundAccentBrush" />
+                      <StaticResource x:Key="SystemControlAccentAcrylicWindowAccentMediumHighBrush" ResourceKey="SystemControlBackgroundAccentBrush" />
                       <StaticResource x:Key="SystemControlChromeMediumAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeHighAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeLowAcrylicElementBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlAltHighAcrylicElementBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlBaseLowAcrylicElementBrush" ResourceKey="SystemControlBackgroundBaseLowBrush" />
                       <StaticResource x:Key="SystemControlAcrylicElementBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
                       <StaticResource x:Key="SystemControlAcrylicWindowBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
                       <StaticResource x:Key="SystemControlChromeHighAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
@@ -247,9 +390,16 @@ jobs:
                       <StaticResource x:Key="SystemControlBaseLowAcrylicWindowBrush" ResourceKey="SystemControlBackgroundBaseLowBrush" />
                   </ResourceDictionary>
                   <ResourceDictionary x:Key="HighContrast">
+                      <StaticResource x:Key="SystemControlAcrylicWindowMediumHighBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlAcrylicElementMediumHighBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
                       <StaticResource x:Key="SystemControlChromeMediumLowAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
                       <StaticResource x:Key="SystemControlAccentAcrylicElementAccentMediumHighBrush" ResourceKey="SystemControlBackgroundAccentBrush" />
+                      <StaticResource x:Key="SystemControlAccentAcrylicWindowAccentMediumHighBrush" ResourceKey="SystemControlBackgroundAccentBrush" />
                       <StaticResource x:Key="SystemControlChromeMediumAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlChromeHighAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlChromeLowAcrylicElementBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlAltHighAcrylicElementBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlBaseLowAcrylicElementBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
                       <StaticResource x:Key="SystemControlAcrylicElementBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
                       <StaticResource x:Key="SystemControlAcrylicWindowBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
                       <StaticResource x:Key="SystemControlChromeHighAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
@@ -282,10 +432,6 @@ jobs:
                   <Setter Property="BorderThickness" Value="2" />
                   <Setter Property="FontSize" Value="15" />
                   <Setter Property="Padding" Value="10,4,6,5" />
-                  <Setter Property="ScrollViewer.HorizontalScrollMode" Value="Auto" />
-                  <Setter Property="ScrollViewer.VerticalScrollMode" Value="Auto" />
-                  <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Hidden" />
-                  <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Hidden" />
               </Style>
 
               <Style x:Key="DefaultPasswordBoxStyle" TargetType="PasswordBox">
@@ -374,24 +520,11 @@ jobs:
             }
           }
 
-          foreach ($xf in @("src\Khoilegram\Controls\Drawers\AnimationDrawer.xaml", "src\Khoilegram\Views\Chats\ChatStatisticsPage.xaml")) {
-            if (Test-Path $xf) {
-              $raw = Get-Content $xf -Raw
-              $upd = $raw -replace '<muxc:ProgressRing', '<ProgressRing' -replace '</muxc:ProgressRing>', '</ProgressRing>'
-              Set-Content $xf $upd -Encoding UTF8 -NoNewline
-            }
-          }
-
           $bgXaml = "src\Khoilegram\Views\BackgroundPage.xaml"
           if (Test-Path $bgXaml) {
             $raw = Get-Content $bgXaml -Raw
             $upd = $raw -replace '<brushes:TiledBrush\s+Source="([^"]+)"\s*/>', '<ImageBrush ImageSource="$1" Stretch="UniformToFill"/>'
             Set-Content $bgXaml $upd -Encoding UTF8 -NoNewline
-          }
-
-          $tipXaml = "src\Khoilegram\Themes\TeachingTip.xaml"
-          if (Test-Path $tipXaml) {
-            Set-Content $tipXaml '<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" />' -Encoding UTF8
           }
 
       - name: Patch projects, manifest, C# 15063+ APIs, WinUI 2.1, and strip bloat
@@ -552,13 +685,26 @@ jobs:
             Set-Content $extCs $upd -Encoding UTF8 -NoNewline
           }
 
-          # Replace 15063+ Window.Current.Compositor, ElementCompositionPreview implicit/translation APIs, and UnloadObject() globally
+          # Patch DefaultStyleKey for TextBox/RichEditBox subclasses + 15063+ Composition/UnloadObject calls globally
           $csAudit = New-Object System.Text.StringBuilder
           $compCount = 0
           $ecpCount = 0
           Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.cs" | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object {
             $raw = Get-Content $_.FullName -Raw
             $upd = $raw
+
+            foreach ($pair in @(
+              @('PhoneTextBox', 'TextBox'),
+              @('ColorTextBox', 'TextBox'),
+              @('PrefixTextBox', 'TextBox'),
+              @('FormattedTextBox', 'RichEditBox')
+            )) {
+              $sub = $pair[0]; $base = $pair[1]
+              if ($upd -match "DefaultStyleKey\s*=\s*typeof\(\s*$sub\s*\)") {
+                $upd = $upd -replace "DefaultStyleKey\s*=\s*typeof\(\s*$sub\s*\)", "DefaultStyleKey = typeof($base)"
+                [void]$csAudit.AppendLine("Patched DefaultStyleKey in $($_.Name): $sub -> $base")
+              }
+            }
 
             if ($upd -match '(?:Windows\.UI\.Xaml\.)?Window\.Current\??\.Compositor\b') {
               $compCount++
@@ -582,12 +728,6 @@ jobs:
           }
           "Patched Window.Current.Compositor files: $compCount" | Tee-Object -Append out\env-info.txt
           "Patched ElementCompositionPreview 15063 files: $ecpCount" | Tee-Object -Append out\env-info.txt
-
-          $signInCs = "src\Khoilegram\Views\SignIn\SignInPage.xaml.cs"
-          if (Test-Path $signInCs) {
-            [void]$csAudit.AppendLine("`r`n=== SignInPage.xaml.cs (patched) ===")
-            [void]$csAudit.AppendLine((Get-Content $signInCs -Raw))
-          }
           Set-Content "out\cs-1607-audit.txt" $csAudit.ToString() -Encoding UTF8
 
           if ($crashLog) {
@@ -595,7 +735,7 @@ jobs:
             Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml.cs" | Where-Object { $_.Name -ne "App.xaml.cs" -and $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object {
               $fileName = $_.Name
               $raw = Get-Content $_.FullName -Raw
-              $repl = "`$1try { this.InitializeComponent(); } catch (global::System.Exception __ex) { try { global::System.IO.File.AppendAllText(global::System.IO.Path.Combine(global::Windows.Storage.ApplicationData.Current.LocalFolder.Path, `"crash-1607.txt`"), `"=== $fileName ===\r\nHR=0x`" + __ex.HResult.ToString(`"X8`") + `"\r\n`" + __ex.Message + `"\r\n`" + __ex.ToString() + `"\r\n\r\n`"); } catch { } throw; }"
+              $repl = "`$1try { Khoilegram.Compat1607.LogInitEnter(`"$fileName`"); this.InitializeComponent(); Khoilegram.Compat1607.LogInitOk(`"$fileName`"); } catch (global::System.Exception __ex) { try { global::System.IO.File.AppendAllText(global::System.IO.Path.Combine(global::Windows.Storage.ApplicationData.Current.LocalFolder.Path, `"crash-1607.txt`"), `"=== $fileName ===\r\nHR=0x`" + __ex.HResult.ToString(`"X8`") + `"\r\n`" + __ex.Message + `"\r\n`" + __ex.ToString() + `"\r\n\r\n`"); } catch { } throw; }"
               $upd = [regex]::Replace($raw, '(?m)^([ \t]*)(?:this\.)?InitializeComponent\(\);[ \t]*\r?$', $repl)
               if ($upd -ne $raw) {
                 $wrapCount++
@@ -613,6 +753,24 @@ jobs:
           }
           namespace Khoilegram {
               public static class Compat1607 {
+                  private static readonly System.Collections.Generic.HashSet<string> _initSeen = new System.Collections.Generic.HashSet<string>();
+
+                  public static void LogInitEnter(string name) {
+                      try {
+                          if (_initSeen.Add("E:" + name)) {
+                              Khoilegram.Logs.PushDiagnostics.Write("xaml.init", "enter=" + name);
+                          }
+                      } catch { }
+                  }
+
+                  public static void LogInitOk(string name) {
+                      try {
+                          if (_initSeen.Add("O:" + name)) {
+                              Khoilegram.Logs.PushDiagnostics.Write("xaml.init", "ok=" + name);
+                          }
+                      } catch { }
+                  }
+
                   public static void UnloadObject(object obj) {
                       if (obj is Windows.UI.Xaml.UIElement el) {
                           el.Visibility = Windows.UI.Xaml.Visibility.Collapsed;
