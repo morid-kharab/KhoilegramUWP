@@ -157,7 +157,6 @@ jobs:
           if (Test-Path $genXaml) {
             $genRaw = Get-Content $genXaml -Raw
             $genUpd = [regex]::Replace($genRaw, '(?m)^[ \t]*<Style\s+TargetType="local:(?:PhoneTextBox|ColorTextBox|PrefixTextBox|FormattedTextBox)"[^>]*/>\r?\n?', '')
-            # Remove 15063+ ContentPopup ControlTemplate so ContentPopup uses native 14393 ContentDialog template (with working buttons)
             $beforeCp = $genUpd
             $genUpd = [regex]::Replace($genUpd, '(?s)[ \t]*<Style\s+TargetType="local:ContentPopup">.*?</Style>\r?\n?', '')
             $cpRemoved = ($genUpd -ne $beforeCp)
@@ -747,15 +746,6 @@ jobs:
             Set-Content $extCs $upd -Encoding UTF8 -NoNewline
           }
 
-          $pbCs = "src\Khoilegram\Services\PlaybackService.cs"
-          if (Test-Path $pbCs) {
-            $raw = Get-Content $pbCs -Raw
-            $upd = $raw -replace 'return _mediaPlayer\.PlaybackSession\.IsSupportedPlaybackRateRange\(min, max\);', 'try { if (Windows.Foundation.Metadata.ApiInformation.IsMethodPresent("Windows.Media.Playback.MediaPlaybackSession", "IsSupportedPlaybackRateRange")) return _mediaPlayer.PlaybackSession.IsSupportedPlaybackRateRange(min, max); } catch { } return false;'
-            Set-Content $pbCs $upd -Encoding UTF8 -NoNewline
-          }
-
-          # Replace 14393-hostile Composition Visual.Offset animations on ChatsList in MainPage.xaml.cs
-          # (prevents visual/hit-test Y desync where tapping chat N opens chat N+1)
           $mainCs = "src\Khoilegram\Views\MainPage.xaml.cs"
           $mainOffsetFixes = 0
           if (Test-Path $mainCs) {
@@ -943,7 +933,10 @@ jobs:
           $ecpCount = 0
           $menuCsCount = 0
           $dialogCsCount = 0
+          $appViewCount = 0
+          $mediaRateCount = 0
           $remainingMenuIconLines = New-Object System.Collections.Generic.List[string]
+          $remainingAppViewLines = New-Object System.Collections.Generic.List[string]
 
           Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.cs" | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object {
             $fileObj = $_
@@ -974,6 +967,46 @@ jobs:
               $ecpCount++
               [void]$csAudit.AppendLine("Patched ElementCompositionPreview 15063 API: $($fileObj.Name)")
               $upd = [regex]::Replace($upd, '(?:Windows\.UI\.Xaml\.Hosting\.)?ElementCompositionPreview\.(SetImplicitShowAnimation|SetImplicitHideAnimation|SetIsTranslationEnabled)\s*\(', 'Khoilegram.Compat1607.$1(')
+            }
+
+            # Patch IApplicationView4 (15063+) CompactOverlay / ViewMode APIs (fixes GalleryView video playback)
+            if ($upd -match 'IsViewModeSupported|TryEnterViewModeAsync|\.ViewMode\b|ViewModePreferences') {
+              $beforeAv = $upd
+              $upd = [regex]::Replace($upd, '([A-Za-z_][A-Za-z0-9_]*(?:\(\))?(?:\s*\??\.\s*[A-Za-z_][A-Za-z0-9_]*(?:\(\))?)*)\s*\??\.\s*IsViewModeSupported\s*\(', 'Khoilegram.Compat1607.IsViewModeSupported($1, ')
+              $upd = [regex]::Replace($upd, '([A-Za-z_][A-Za-z0-9_]*(?:\(\))?(?:\s*\??\.\s*[A-Za-z_][A-Za-z0-9_]*(?:\(\))?)*)\s*\??\.\s*TryEnterViewModeAsync\s*\(', 'Khoilegram.Compat1607.TryEnterViewModeAsync($1, ')
+              $upd = [regex]::Replace($upd, '((?:Windows\.UI\.ViewManagement\.)?ApplicationView\.GetForCurrentView\(\))\s*\??\.\s*ViewMode\b', 'Khoilegram.Compat1607.GetViewMode($1)')
+
+              $avVars = New-Object System.Collections.Generic.HashSet[string]
+              foreach ($vm in [regex]::Matches($upd, '\bvar\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:Windows\.UI\.ViewManagement\.)?ApplicationView\.GetForCurrentView\s*\(\s*\)')) {
+                [void]$avVars.Add($vm.Groups[1].Value)
+              }
+              foreach ($vm in [regex]::Matches($upd, '\b(?:Windows\.UI\.ViewManagement\.)?ApplicationView\s+([A-Za-z_][A-Za-z0-9_]*)\b')) {
+                [void]$avVars.Add($vm.Groups[1].Value)
+              }
+              foreach ($vn in $avVars) {
+                $escVn = [regex]::Escape($vn)
+                $upd = [regex]::Replace($upd, "\b$escVn\s*\??\.\s*ViewMode\b", "Khoilegram.Compat1607.GetViewMode($vn)")
+              }
+
+              if ($upd -ne $beforeAv) {
+                $appViewCount++
+                [void]$csAudit.AppendLine("Patched IApplicationView4 in C#: $($fileObj.Name)")
+              }
+              foreach ($ln in ($upd -split "\r?\n")) {
+                if ($ln -match 'IsViewModeSupported|TryEnterViewModeAsync|\.ViewMode\b|ViewModePreferences' -and $ln -notmatch 'Compat1607\.(IsViewModeSupported|TryEnterViewModeAsync|GetViewMode)') {
+                  $remainingAppViewLines.Add("$($fileObj.Name): $($ln.Trim())")
+                }
+              }
+            }
+
+            # Patch IMediaPlaybackSession2.IsSupportedPlaybackRateRange (15063+) across all C# files
+            if ($upd -match '\.IsSupportedPlaybackRateRange\s*\(') {
+              $beforeMr = $upd
+              $upd = [regex]::Replace($upd, '([A-Za-z_][A-Za-z0-9_\.]*(?:\?\.[A-Za-z_][A-Za-z0-9_\.]*)*)\??\.IsSupportedPlaybackRateRange\s*\(', 'Khoilegram.Compat1607.IsSupportedPlaybackRateRange($1, ')
+              if ($upd -ne $beforeMr) {
+                $mediaRateCount++
+                [void]$csAudit.AppendLine("Patched MediaPlaybackSession.IsSupportedPlaybackRateRange in C#: $($fileObj.Name)")
+              }
             }
 
             $hasXamlMenu = $xamlMenuNames.ContainsKey($fileObj.Name)
@@ -1061,26 +1094,13 @@ jobs:
 
           [void]$csAudit.AppendLine("`r`n=== Remaining .Icon / KeyboardAcceleratorTextOverride lines in MenuFlyout files ===")
           foreach ($l in $remainingMenuIconLines) { [void]$csAudit.AppendLine($l) }
-
-          foreach ($inspectName in @("ChatsPage.xaml", "ChatsListView.cs", "ChatsListViewItem.cs")) {
-            $f = Get-ChildItem "src\Khoilegram" -Recurse -Filter $inspectName | Select-Object -First 1
-            if ($f) {
-              [void]$csAudit.AppendLine("`r`n=== $inspectName ===")
-              [void]$csAudit.AppendLine((Get-Content $f.FullName -Raw))
-            }
-          }
-          $mainXamlFile = "src\Khoilegram\Views\MainPage.xaml"
-          if (Test-Path $mainXamlFile) {
-            $mx = Get-Content $mainXamlFile -Raw
-            $mm = [regex]::Match($mx, '(?s)<Grid\s+x:Name="DialogsPanel".*?x:Name="ChatsList"[^>]*>.*?</Grid>')
-            if ($mm.Success) {
-              [void]$csAudit.AppendLine("`r`n=== MainPage.xaml (DialogsPanel excerpt) ===")
-              [void]$csAudit.AppendLine($mm.Value)
-            }
-          }
+          [void]$csAudit.AppendLine("`r`n=== Remaining IApplicationView4 / ViewMode lines ===")
+          foreach ($l in $remainingAppViewLines) { [void]$csAudit.AppendLine($l) }
 
           "Patched Window.Current.Compositor files: $compCount" | Tee-Object -Append out\env-info.txt
           "Patched ElementCompositionPreview 15063 files: $ecpCount" | Tee-Object -Append out\env-info.txt
+          "Patched IApplicationView4 files: $appViewCount" | Tee-Object -Append out\env-info.txt
+          "Patched MediaPlaybackSession.IsSupportedPlaybackRateRange files: $mediaRateCount" | Tee-Object -Append out\env-info.txt
           "Patched MenuFlyout*.Icon/Accel C# files: $menuCsCount" | Tee-Object -Append out\env-info.txt
           "Patched IContentDialog2 C# files: $dialogCsCount" | Tee-Object -Append out\env-info.txt
           Set-Content "out\cs-1607-audit.txt" $csAudit.ToString() -Encoding UTF8
@@ -1113,6 +1133,8 @@ jobs:
                   public static readonly bool HasMenuFlyoutItemIcon = Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent("Windows.UI.Xaml.Controls.MenuFlyoutItem", "Icon");
                   public static readonly bool HasMenuAccelOverride = Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent("Windows.UI.Xaml.Controls.MenuFlyoutItem", "KeyboardAcceleratorTextOverride");
                   public static readonly bool HasContentDialog2 = Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent("Windows.UI.Xaml.Controls.ContentDialog", "DefaultButton");
+                  public static readonly bool HasApplicationView4 = Windows.Foundation.Metadata.ApiInformation.IsMethodPresent("Windows.UI.ViewManagement.ApplicationView", "IsViewModeSupported");
+                  public static readonly bool HasPlaybackRateRange = Windows.Foundation.Metadata.ApiInformation.IsMethodPresent("Windows.Media.Playback.MediaPlaybackSession", "IsSupportedPlaybackRateRange");
 
                   private static void EnsureUnhandledHook() {
                       if (_unhandledHooked) return;
@@ -1152,6 +1174,31 @@ jobs:
                               Khoilegram.Logs.PushDiagnostics.Write("xaml.init", "ok=" + name);
                           }
                       } catch { }
+                  }
+
+                  public static bool IsViewModeSupported(Windows.UI.ViewManagement.ApplicationView view, Windows.UI.ViewManagement.ApplicationViewMode mode) {
+                      if (!HasApplicationView4 || view == null) return false;
+                      try { return view.IsViewModeSupported(mode); } catch { return false; }
+                  }
+
+                  public static Windows.UI.ViewManagement.ApplicationViewMode GetViewMode(Windows.UI.ViewManagement.ApplicationView view) {
+                      if (!HasApplicationView4 || view == null) return Windows.UI.ViewManagement.ApplicationViewMode.Default;
+                      try { return view.ViewMode; } catch { return Windows.UI.ViewManagement.ApplicationViewMode.Default; }
+                  }
+
+                  public static Windows.Foundation.IAsyncOperation<bool> TryEnterViewModeAsync(Windows.UI.ViewManagement.ApplicationView view, Windows.UI.ViewManagement.ApplicationViewMode mode) {
+                      if (!HasApplicationView4 || view == null) return System.Runtime.InteropServices.WindowsRuntime.AsyncInfo.Run<bool>((System.Threading.CancellationToken _) => System.Threading.Tasks.Task.FromResult(false));
+                      try { return view.TryEnterViewModeAsync(mode); } catch { return System.Runtime.InteropServices.WindowsRuntime.AsyncInfo.Run<bool>((System.Threading.CancellationToken _) => System.Threading.Tasks.Task.FromResult(false)); }
+                  }
+
+                  public static Windows.Foundation.IAsyncOperation<bool> TryEnterViewModeAsync(Windows.UI.ViewManagement.ApplicationView view, Windows.UI.ViewManagement.ApplicationViewMode mode, Windows.UI.ViewManagement.ViewModePreferences prefs) {
+                      if (!HasApplicationView4 || view == null) return System.Runtime.InteropServices.WindowsRuntime.AsyncInfo.Run<bool>((System.Threading.CancellationToken _) => System.Threading.Tasks.Task.FromResult(false));
+                      try { return view.TryEnterViewModeAsync(mode, prefs); } catch { return System.Runtime.InteropServices.WindowsRuntime.AsyncInfo.Run<bool>((System.Threading.CancellationToken _) => System.Threading.Tasks.Task.FromResult(false)); }
+                  }
+
+                  public static bool IsSupportedPlaybackRateRange(Windows.Media.Playback.MediaPlaybackSession session, double min, double max) {
+                      if (!HasPlaybackRateRange || session == null) return false;
+                      try { return session.IsSupportedPlaybackRateRange(min, max); } catch { return false; }
                   }
 
                   public static void SetMenuIcon(object item, Windows.UI.Xaml.Controls.IconElement icon) {
