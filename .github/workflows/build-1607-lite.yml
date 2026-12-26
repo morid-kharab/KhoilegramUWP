@@ -136,6 +136,7 @@ jobs:
           $script:acrylicFixCount = 0
           $script:elemStripCount = 0
           $script:crConvFixCount = 0
+          $script:dialogTplStripCount = 0
           $report = New-Object System.Text.StringBuilder
           $muxcTags = New-Object System.Collections.Generic.HashSet[string]
 
@@ -156,14 +157,11 @@ jobs:
           if (Test-Path $genXaml) {
             $genRaw = Get-Content $genXaml -Raw
             $genUpd = [regex]::Replace($genRaw, '(?m)^[ \t]*<Style\s+TargetType="local:(?:PhoneTextBox|ColorTextBox|PrefixTextBox|FormattedTextBox)"[^>]*/>\r?\n?', '')
-            $cpCs = Get-ChildItem "src\Khoilegram" -Recurse -Filter "ContentPopup.cs" | Select-Object -First 1
-            $cpHasClose = $cpCs -and ((Get-Content $cpCs.FullName -Raw) -match 'CloseButtonTextProperty')
-            if (-not $cpHasClose) {
-              $genUpd = $genUpd -replace '\s*Content="\{TemplateBinding CloseButtonText\}"', '' -replace '\s*Style="\{TemplateBinding CloseButtonStyle\}"', ''
-            }
+            # Hide the 15063-only CloseButton by default in ContentPopup's ControlTemplate
+            $genUpd = [regex]::Replace($genUpd, '<Button\s+x:Name="CloseButton"(?![^>]*\bVisibility=)', '<Button x:Name="CloseButton" Visibility="Collapsed"')
             if ($genUpd -ne $genRaw) {
               Set-Content $genXaml $genUpd -Encoding UTF8 -NoNewline
-              [void]$report.AppendLine("Patched Generic.xaml: removed empty Default*BoxStyle overrides (cpHasClose=$cpHasClose)")
+              [void]$report.AppendLine("Patched Generic.xaml: removed empty Default*BoxStyle overrides + collapsed CloseButton by default")
             }
           }
 
@@ -203,7 +201,22 @@ jobs:
             })
             $upd = [regex]::Replace($upd, '(?i)\s+x:Load="[^"]*"', '')
 
-            # Replace WinUI 2.2+ TopLeft/BottomRightCornerRadiusDoubleValueConverter bindings with static 1px radius
+            # Strip 15063+ IContentDialog2 TemplateBindings & attributes (fixes native fail-fast on ContentPopup.ShowAsync)
+            $beforeDlg = $script:dialogTplStripCount
+            $upd = [regex]::Replace($upd, '\s+(?:Style|Content)="\{TemplateBinding\s+(?:PrimaryButtonStyle|SecondaryButtonStyle|CloseButtonStyle|CloseButtonText)\}"', {
+              param($m)
+              $script:dialogTplStripCount++
+              return ''
+            })
+            $upd = [regex]::Replace($upd, '\s+(?:PrimaryButtonStyle|SecondaryButtonStyle|CloseButtonStyle|CloseButtonText|IsShadowEnabled)="[^"]*"', {
+              param($m)
+              $script:dialogTplStripCount++
+              return ''
+            })
+            if ($script:dialogTplStripCount -gt $beforeDlg) {
+              [void]$report.AppendLine("Stripped IContentDialog2 XAML bindings/attrs ($($script:dialogTplStripCount - $beforeDlg)): $($file.Name)")
+            }
+
             $beforeCr = $script:crConvFixCount
             $upd = [regex]::Replace($upd, '\b(Radius[XY])="\{Binding[^"]*(?:TopLeft|BottomRight)CornerRadiusDoubleValueConverter[^"]*\}"', {
               param($m)
@@ -335,6 +348,7 @@ jobs:
           }
 
           "Converted x:Load='False' to x:DeferLoadStrategy='Lazy': $script:lazyCount" | Tee-Object -Append out\env-info.txt
+          "Stripped IContentDialog2 XAML bindings/attrs: $script:dialogTplStripCount" | Tee-Object -Append out\env-info.txt
           "Replaced CornerRadiusDoubleValueConverter occurrences: $script:crConvFixCount" | Tee-Object -Append out\env-info.txt
           "Stripped MenuFlyout*.Icon occurrences: $script:menuIconStripCount" | Tee-Object -Append out\env-info.txt
           "Replaced Acrylic/RevealBrush occurrences: $script:acrylicFixCount" | Tee-Object -Append out\env-info.txt
@@ -732,7 +746,6 @@ jobs:
             Set-Content $extCs $upd -Encoding UTF8 -NoNewline
           }
 
-          # Guard 15063+ MediaPlaybackSession.IsSupportedPlaybackRateRange in PlaybackService.cs
           $pbCs = "src\Khoilegram\Services\PlaybackService.cs"
           if (Test-Path $pbCs) {
             $raw = Get-Content $pbCs -Raw
@@ -740,9 +753,9 @@ jobs:
             Set-Content $pbCs $upd -Encoding UTF8 -NoNewline
           }
 
-          # Helper: strip "Icon = <expr>" properties inside "new (Toggle)?MenuFlyout(Sub)?Item { ... }" initializers safely
-          function Strip-MenuFlyoutInitializerIcons([string]$code) {
-            $rx = [regex]'new\s+(?:Windows\.UI\.Xaml\.Controls\.)?(?:Toggle)?MenuFlyout(?:Sub)?Item\s*\{'
+          # Helper: strip named properties from "new <typePattern> { ... }" object initializers safely
+          function Strip-InitializerProps([string]$code, [string]$typePattern, [string]$propPattern) {
+            $rx = [regex]"new\s+(?:Windows\.UI\.Xaml\.Controls\.)?(?:$typePattern)\s*\{"
             $pos = 0
             while ($true) {
               $m = $rx.Match($code, $pos)
@@ -772,7 +785,7 @@ jobs:
               }
               if ($closeIdx -lt 0) { $pos = $openIdx + 1; continue }
               $inner = $code.Substring($openIdx + 1, $closeIdx - $openIdx - 1)
-              $im = [regex]::Match($inner, '(?<![A-Za-z0-9_\.])Icon\s*=')
+              $im = [regex]::Match($inner, "(?<![A-Za-z0-9_\.])(?:$propPattern)\s*=")
               if ($im.Success) {
                 $d = 0; $p = 0; $s = $false; $c = $false; $e = $false
                 $j = $im.Index + $im.Length
@@ -803,12 +816,29 @@ jobs:
             return $code
           }
 
+          # Collect all XAML-named MenuFlyoutItem / ToggleMenuFlyoutItem / MenuFlyoutSubItem fields
+          $xamlMenuNames = @{}
+          Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml" | ForEach-Object {
+            $xRaw = Get-Content $_.FullName -Raw
+            $names = New-Object System.Collections.Generic.HashSet[string]
+            foreach ($tm in [regex]::Matches($xRaw, '<(?:Toggle)?MenuFlyout(?:Sub)?Item\b[^>]*\b(?:x:)?Name="([A-Za-z_][A-Za-z0-9_]*)"')) {
+              [void]$names.Add($tm.Groups[1].Value)
+            }
+            if ($names.Count -gt 0) {
+              $xamlMenuNames[$_.Name + ".cs"] = $names
+            }
+          }
+
           $csAudit = New-Object System.Text.StringBuilder
           $compCount = 0
           $ecpCount = 0
           $menuCsCount = 0
+          $dialogCsCount = 0
+          $remainingMenuIconLines = New-Object System.Collections.Generic.List[string]
+
           Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.cs" | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object {
-            $raw = Get-Content $_.FullName -Raw
+            $fileObj = $_
+            $raw = Get-Content $fileObj.FullName -Raw
             $upd = $raw
 
             foreach ($pair in @(
@@ -820,38 +850,72 @@ jobs:
               $sub = $pair[0]; $base = $pair[1]
               if ($upd -match "DefaultStyleKey\s*=\s*typeof\(\s*$sub\s*\)") {
                 $upd = $upd -replace "DefaultStyleKey\s*=\s*typeof\(\s*$sub\s*\)", "DefaultStyleKey = typeof($base)"
-                [void]$csAudit.AppendLine("Patched DefaultStyleKey in $($_.Name): $sub -> $base")
+                [void]$csAudit.AppendLine("Patched DefaultStyleKey in $($fileObj.Name): $sub -> $base")
               }
             }
 
             if ($upd -match '(?:Windows\.UI\.Xaml\.)?Window\.Current\??\.Compositor\b') {
               $compCount++
-              [void]$csAudit.AppendLine("Patched Window.Current.Compositor: $($_.Name)")
+              [void]$csAudit.AppendLine("Patched Window.Current.Compositor: $($fileObj.Name)")
               $upd = [regex]::Replace($upd, '(?<![A-Za-z0-9_])(?:Windows\.UI\.Xaml\.)?Window\.Current\??\.Compositor\b', 'Khoilegram.Compat1607.GetCompositor()')
             }
 
             if ($upd -match 'ElementCompositionPreview\.(SetImplicitShowAnimation|SetImplicitHideAnimation|SetIsTranslationEnabled)\s*\(') {
               $ecpCount++
-              [void]$csAudit.AppendLine("Patched ElementCompositionPreview 15063 API: $($_.Name)")
+              [void]$csAudit.AppendLine("Patched ElementCompositionPreview 15063 API: $($fileObj.Name)")
               $upd = [regex]::Replace($upd, '(?:Windows\.UI\.Xaml\.Hosting\.)?ElementCompositionPreview\.(SetImplicitShowAnimation|SetImplicitHideAnimation|SetIsTranslationEnabled)\s*\(', 'Khoilegram.Compat1607.$1(')
             }
 
-            if ($upd -match '(?:Toggle)?MenuFlyout(?:Sub)?Item') {
+            # Patch ALL MenuFlyoutItem / ToggleMenuFlyoutItem / MenuFlyoutSubItem 15063+ Icon & KeyboardAcceleratorTextOverride usages
+            $hasXamlMenu = $xamlMenuNames.ContainsKey($fileObj.Name)
+            if ($hasXamlMenu -or $upd -match '(?:Toggle)?MenuFlyout(?:Sub)?Item|KeyboardAcceleratorTextOverride') {
               $beforeM = $upd
-              $upd = Strip-MenuFlyoutInitializerIcons $upd
+              $upd = Strip-InitializerProps $upd '(?:Toggle)?MenuFlyout(?:Sub)?Item' 'Icon|KeyboardAcceleratorTextOverride'
+
               $menuVars = New-Object System.Collections.Generic.HashSet[string]
-              foreach ($vm in [regex]::Matches($upd, '\bvar\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*new\s+(?:Windows\.UI\.Xaml\.Controls\.)?(?:Toggle)?MenuFlyout(?:Sub)?Item\b')) {
+              if ($hasXamlMenu) {
+                foreach ($xn in $xamlMenuNames[$fileObj.Name]) { [void]$menuVars.Add($xn) }
+              }
+              foreach ($vm in [regex]::Matches($upd, '\bvar\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:new\s+(?:Windows\.UI\.Xaml\.Controls\.)?(?:Toggle)?MenuFlyout(?:Sub)?Item\b|[^;\r\n]+\bas\s+(?:Windows\.UI\.Xaml\.Controls\.)?(?:Toggle)?MenuFlyout(?:Sub)?Item\b|\(\s*(?:Windows\.UI\.Xaml\.Controls\.)?(?:Toggle)?MenuFlyout(?:Sub)?Item\s*\))')) {
                 [void]$menuVars.Add($vm.Groups[1].Value)
               }
               foreach ($vm in [regex]::Matches($upd, '\b(?:Toggle)?MenuFlyout(?:Sub)?Item\s+([A-Za-z_][A-Za-z0-9_]*)\b')) {
                 [void]$menuVars.Add($vm.Groups[1].Value)
               }
               foreach ($vn in $menuVars) {
-                $upd = [regex]::Replace($upd, "\b$([regex]::Escape($vn))\.Icon\s*=\s*([^;]+);", "Khoilegram.Compat1607.SetMenuIcon($vn, `$1);")
+                $escVn = [regex]::Escape($vn)
+                $upd = [regex]::Replace($upd, "(?m)^([ \t]*)$escVn\.Icon\s*=\s*([^;\r\n]+);", "`$1Khoilegram.Compat1607.SetMenuIcon($vn, `$2);")
+                $upd = [regex]::Replace($upd, "(?m)^([ \t]*)$escVn\.KeyboardAcceleratorTextOverride\s*=\s*([^;\r\n]+);", "`$1Khoilegram.Compat1607.SetMenuAccelOverride($vn, `$2);")
               }
+              # Catch inline casts like ((MenuFlyoutItem)x).Icon = ...; or (x as MenuFlyoutItem).Icon = ...;
+              $upd = [regex]::Replace($upd, '(?m)^([ \t]*)(\(\s*(?:\(\s*(?:Toggle)?MenuFlyout(?:Sub)?Item\s*\)\s*[^)\r\n]+|[^)\r\n]+\bas\s+(?:Toggle)?MenuFlyout(?:Sub)?Item)\s*\))\.Icon\s*=\s*([^;\r\n]+);', '$1Khoilegram.Compat1607.SetMenuIcon($2, $3);')
+
               if ($upd -ne $beforeM) {
                 $menuCsCount++
-                [void]$csAudit.AppendLine("Patched MenuFlyout*.Icon in C#: $($_.Name)")
+                [void]$csAudit.AppendLine("Patched MenuFlyout*.Icon/Accel in C#: $($fileObj.Name)")
+              }
+
+              # Audit any remaining .Icon or KeyboardAcceleratorTextOverride in files mentioning MenuFlyout
+              foreach ($ln in ($upd -split "\r?\n")) {
+                if ($ln -match '\.Icon\b|KeyboardAcceleratorTextOverride' -and $ln -notmatch 'Compat1607\.SetMenu' -and $ln -notmatch 'AppBarButton|NavigationView|ChatFolder|BitmapIcon|FontIcon') {
+                  $remainingMenuIconLines.Add("$($fileObj.Name): $($ln.Trim())")
+                }
+              }
+            }
+
+            # Patch 15063+ IContentDialog2 properties in C# (DefaultButton, CloseButtonText, Primary/Secondary/CloseButtonStyle)
+            if ($upd -match 'ContentDialogButton|CloseButtonText|PrimaryButtonStyle|SecondaryButtonStyle|CloseButtonStyle') {
+              $beforeD = $upd
+              $upd = Strip-InitializerProps $upd 'ContentDialog|ContentPopup|[A-Za-z0-9_]+Popup' 'DefaultButton|PrimaryButtonStyle|SecondaryButtonStyle|CloseButtonStyle'
+              $upd = [regex]::Replace($upd, '(?m)^([ \t]*)([A-Za-z_][A-Za-z0-9_\.]*)\.DefaultButton\s*=\s*(ContentDialogButton\.[A-Za-z0-9_]+)\s*;', '$1Khoilegram.Compat1607.SetDefaultButton($2, $3);')
+              $upd = [regex]::Replace($upd, '(?m)^([ \t]*)(?:this\.)?DefaultButton\s*=\s*(ContentDialogButton\.[A-Za-z0-9_]+)\s*;', '$1Khoilegram.Compat1607.SetDefaultButton(this, $2);')
+              $upd = [regex]::Replace($upd, '(?m)^([ \t]*)([A-Za-z_][A-Za-z0-9_\.]*)\.CloseButtonText\s*=\s*([^;\r\n]+);', '$1Khoilegram.Compat1607.SetCloseButtonText($2, $3);')
+              $upd = [regex]::Replace($upd, '(?m)^([ \t]*)(?:this\.)?CloseButtonText\s*=\s*([^;\r\n]+);', '$1Khoilegram.Compat1607.SetCloseButtonText(this, $2);')
+              $upd = [regex]::Replace($upd, '(?m)^([ \t]*)([A-Za-z_][A-Za-z0-9_\.]*)\.(Primary|Secondary|Close)ButtonStyle\s*=\s*([^;\r\n]+);', '$1Khoilegram.Compat1607.SetDialogButtonStyle($2, "$3", $4);')
+              $upd = [regex]::Replace($upd, '(?m)^([ \t]*)(?:this\.)?(Primary|Secondary|Close)ButtonStyle\s*=\s*([^;\r\n]+);', '$1Khoilegram.Compat1607.SetDialogButtonStyle(this, "$2", $3);')
+              if ($upd -ne $beforeD) {
+                $dialogCsCount++
+                [void]$csAudit.AppendLine("Patched IContentDialog2 properties in C#: $($fileObj.Name)")
               }
             }
 
@@ -860,16 +924,13 @@ jobs:
             }
 
             if ($upd -ne $raw) {
-              Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
+              Set-Content $fileObj.FullName $upd -Encoding UTF8 -NoNewline
             }
           }
 
-          # Clamp Rects and guard ArrangeOverride in MasterDetailPanel.cs
           $mdpFile = Get-ChildItem "src\Khoilegram" -Recurse -Filter "MasterDetailPanel.cs" | Select-Object -First 1
           if ($mdpFile) {
             $mdpRaw = Get-Content $mdpFile.FullName -Raw
-            [void]$csAudit.AppendLine("`r`n=== MasterDetailPanel.cs (original) ===")
-            [void]$csAudit.AppendLine($mdpRaw)
             $mdpUpd = $mdpRaw -replace '\bnew\s+(?:Windows\.Foundation\.)?Rect\s*\(', 'Khoilegram.Compat1607.SafeRect('
             $am = [regex]::Match($mdpUpd, 'protected\s+override\s+(?:Windows\.Foundation\.)?Size\s+ArrangeOverride\s*\(\s*(?:Windows\.Foundation\.)?Size\s+([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\{')
             if ($am.Success) {
@@ -885,21 +946,26 @@ jobs:
                 $inner = $mdpUpd.Substring($openIdx + 1, $closeIdx - $openIdx - 1)
                 $wrapped = "`r`n            try {`r`n$inner`r`n            } catch (global::System.Exception __ex) { Khoilegram.Compat1607.LogError(`"MasterDetailPanel.ArrangeOverride`", __ex); return $paramName; }`r`n        "
                 $mdpUpd = $mdpUpd.Substring(0, $openIdx + 1) + $wrapped + $mdpUpd.Substring($closeIdx)
-                [void]$csAudit.AppendLine("Patched MasterDetailPanel.cs: SafeRect + ArrangeOverride try/catch")
               }
             }
             Set-Content $mdpFile.FullName $mdpUpd -Encoding UTF8 -NoNewline
           }
 
-          $mfhFile = Get-ChildItem "src\Khoilegram" -Recurse -Filter "MenuFlyoutHelper.cs" | Select-Object -First 1
-          if ($mfhFile) {
-            [void]$csAudit.AppendLine("`r`n=== MenuFlyoutHelper.cs (patched) ===")
-            [void]$csAudit.AppendLine((Get-Content $mfhFile.FullName -Raw))
+          [void]$csAudit.AppendLine("`r`n=== Remaining .Icon / KeyboardAcceleratorTextOverride lines in MenuFlyout files ===")
+          foreach ($l in $remainingMenuIconLines) { [void]$csAudit.AppendLine($l) }
+
+          foreach ($inspectName in @("ContentPopup.cs", "ApiInfo.cs", "AttachPickerFlyout.xaml.cs")) {
+            $f = Get-ChildItem "src\Khoilegram" -Recurse -Filter $inspectName | Select-Object -First 1
+            if ($f) {
+              [void]$csAudit.AppendLine("`r`n=== $inspectName ===")
+              [void]$csAudit.AppendLine((Get-Content $f.FullName -Raw))
+            }
           }
 
           "Patched Window.Current.Compositor files: $compCount" | Tee-Object -Append out\env-info.txt
           "Patched ElementCompositionPreview 15063 files: $ecpCount" | Tee-Object -Append out\env-info.txt
-          "Patched MenuFlyout*.Icon C# files: $menuCsCount" | Tee-Object -Append out\env-info.txt
+          "Patched MenuFlyout*.Icon/Accel C# files: $menuCsCount" | Tee-Object -Append out\env-info.txt
+          "Patched IContentDialog2 C# files: $dialogCsCount" | Tee-Object -Append out\env-info.txt
           Set-Content "out\cs-1607-audit.txt" $csAudit.ToString() -Encoding UTF8
 
           if ($crashLog) {
@@ -928,6 +994,8 @@ jobs:
                   private static readonly System.Collections.Generic.HashSet<string> _initSeen = new System.Collections.Generic.HashSet<string>();
                   private static bool _unhandledHooked;
                   public static readonly bool HasMenuFlyoutItemIcon = Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent("Windows.UI.Xaml.Controls.MenuFlyoutItem", "Icon");
+                  public static readonly bool HasMenuAccelOverride = Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent("Windows.UI.Xaml.Controls.MenuFlyoutItem", "KeyboardAcceleratorTextOverride");
+                  public static readonly bool HasContentDialog2 = Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent("Windows.UI.Xaml.Controls.ContentDialog", "DefaultButton");
 
                   private static void EnsureUnhandledHook() {
                       if (_unhandledHooked) return;
@@ -969,11 +1037,42 @@ jobs:
                       } catch { }
                   }
 
-                  public static void SetMenuIcon(Windows.UI.Xaml.Controls.MenuFlyoutItemBase item, Windows.UI.Xaml.Controls.IconElement icon) {
+                  public static void SetMenuIcon(object item, Windows.UI.Xaml.Controls.IconElement icon) {
                       if (!HasMenuFlyoutItemIcon || item == null || icon == null) return;
                       try {
                           if (item is Windows.UI.Xaml.Controls.MenuFlyoutItem m) m.Icon = icon;
                           else if (item is Windows.UI.Xaml.Controls.MenuFlyoutSubItem s) s.Icon = icon;
+                      } catch { }
+                  }
+
+                  public static void SetMenuAccelOverride(object item, string text) {
+                      if (!HasMenuAccelOverride || item == null) return;
+                      try {
+                          if (item is Windows.UI.Xaml.Controls.MenuFlyoutItem m) m.KeyboardAcceleratorTextOverride = text;
+                      } catch { }
+                  }
+
+                  public static void SetDefaultButton(Windows.UI.Xaml.Controls.ContentDialog dialog, Windows.UI.Xaml.Controls.ContentDialogButton value) {
+                      if (!HasContentDialog2 || dialog == null) return;
+                      try { dialog.DefaultButton = value; } catch { }
+                  }
+
+                  public static void SetCloseButtonText(Windows.UI.Xaml.Controls.ContentDialog dialog, string text) {
+                      if (dialog == null) return;
+                      if (HasContentDialog2) {
+                          try { dialog.CloseButtonText = text; return; } catch { }
+                      }
+                      if (!string.IsNullOrEmpty(text) && string.IsNullOrEmpty(dialog.SecondaryButtonText)) {
+                          dialog.SecondaryButtonText = text;
+                      }
+                  }
+
+                  public static void SetDialogButtonStyle(Windows.UI.Xaml.Controls.ContentDialog dialog, string which, Windows.UI.Xaml.Style style) {
+                      if (!HasContentDialog2 || dialog == null) return;
+                      try {
+                          if (which == "Primary") dialog.PrimaryButtonStyle = style;
+                          else if (which == "Secondary") dialog.SecondaryButtonStyle = style;
+                          else if (which == "Close") dialog.CloseButtonStyle = style;
                       } catch { }
                   }
 
