@@ -125,7 +125,7 @@ jobs:
           }
           "TDLIB_ROOT=$stagedDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Patch projects, Conditional XAML, x:Load, 15063 APIs, WinUI 2.1, and strip bloat
+      - name: Patch projects, Conditional XAML, x:DeferLoadStrategy, 15063 APIs, WinUI 2.1, and strip bloat
         shell: pwsh
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
@@ -137,16 +137,6 @@ jobs:
           $strip = "${{ inputs.strip_bloat }}" -eq "true"
           $fastDev = "${{ inputs.fast_dev_build }}" -eq "true"
           $allowBootTest = "${{ inputs.allow_boot_test_without_api_keys }}" -eq "true"
-
-          # Dump startup XAML/code files for rapid diagnosis
-          $inspect = New-Object System.Text.StringBuilder
-          foreach ($f in @("src\Khoilegram\App.xaml", "src\Khoilegram\Views\Host\RootPage.xaml", "src\Khoilegram\Views\Host\RootPage.xaml.cs", "src\Khoilegram\Themes\ReplaceRevealBrushes.xaml")) {
-            if (Test-Path $f) {
-              [void]$inspect.AppendLine("=== $f ===")
-              [void]$inspect.AppendLine((Get-Content $f -Raw))
-            }
-          }
-          Set-Content "out\startup-inspect.txt" $inspect.ToString() -Encoding UTF8
 
           # Write Constants.Secret.cs if GitHub Secrets are configured
           if ($env:TG_API_ID -and $env:TG_API_HASH) {
@@ -208,7 +198,8 @@ jobs:
             $xml.Save($_.FullName)
           }
 
-          # Transform all XAML files for 14393: resolve Conditional XAML (contract >= 4) and strip x:Load
+          # Transform all XAML files for 14393: resolve Conditional XAML (contract >= 4) and convert x:Load="False" -> x:DeferLoadStrategy="Lazy"
+          $script:lazyCount = 0
           Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml" | ForEach-Object {
             $raw = Get-Content $_.FullName -Raw
             $upd = $raw
@@ -233,11 +224,40 @@ jobs:
               }
             }
 
-            $upd = [regex]::Replace($upd, '\s+x:Load="[^"]*"', '')
+            $upd = [regex]::Replace($upd, '(?i)<[^>]*\bx:Load="False"[^>]*>', {
+              param($tagMatch)
+              $t = $tagMatch.Value
+              if ($t -match '\b(?:x:)?Name="') {
+                $script:lazyCount++
+                return [regex]::Replace($t, '(?i)\bx:Load="False"', 'x:DeferLoadStrategy="Lazy"')
+              }
+              return [regex]::Replace($t, '(?i)\s+x:Load="False"', '')
+            })
+            $upd = [regex]::Replace($upd, '(?i)\s+x:Load="[^"]*"', '')
 
             if ($upd -ne $raw) {
               Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
             }
+          }
+          "Converted x:Load='False' to x:DeferLoadStrategy='Lazy': $script:lazyCount" | Tee-Object -Append out\env-info.txt
+
+          # Replace 1709-only Acrylic system brush keys in App.xaml with 14393 solid equivalents
+          $appXaml = "src\Khoilegram\App.xaml"
+          if (Test-Path $appXaml) {
+            $raw = Get-Content $appXaml -Raw
+            $upd = $raw `
+              -replace 'SystemControlChromeMediumLowAcrylicElementMediumBrush', 'SystemControlBackgroundChromeMediumLowBrush' `
+              -replace 'SystemControlAccentAcrylicElementAccentMediumHighBrush', 'SystemControlBackgroundAccentBrush' `
+              -replace 'SystemControlChromeMediumAcrylicElementMediumBrush', 'SystemControlBackgroundChromeMediumBrush'
+            Set-Content $appXaml $upd -Encoding UTF8 -NoNewline
+          }
+
+          # Null-guard DropShadowEx in RootPage.xaml.cs
+          $rootCs = "src\Khoilegram\Views\Host\RootPage.xaml.cs"
+          if (Test-Path $rootCs) {
+            $raw = Get-Content $rootCs -Raw
+            $upd = $raw -replace 'shadow\.Size = args\.NewSize\.ToVector2\(\);', 'if (shadow != null) { shadow.Size = args.NewSize.ToVector2(); }'
+            Set-Content $rootCs $upd -Encoding UTF8 -NoNewline
           }
 
           # Strip 15063-only XYFocusKeyboardNavigation attribute from Generic.xaml
@@ -359,15 +379,18 @@ jobs:
             }
           }
 
-          # In fast_dev_build, wrap InitializeComponent() across all XAML code-behind files to log exact XAML crash to LocalState\crash-1607.txt
+          # In fast_dev_build, wrap InitializeComponent() across XAML code-behind files (CRLF-safe) to log any remaining XAML crash to LocalState\crash-1607.txt
           if ($fastDev) {
+            $wrapCount = 0
             Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml.cs" | Where-Object { $_.Name -ne "App.xaml.cs" -and $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object {
               $raw = Get-Content $_.FullName -Raw
-              $upd = [regex]::Replace($raw, '(?m)^([ \t]*)(?:this\.)?InitializeComponent\(\);[ \t]*$', '$1try { this.InitializeComponent(); } catch (global::System.Exception __ex) { try { global::System.IO.File.AppendAllText(global::System.IO.Path.Combine(global::Windows.Storage.ApplicationData.Current.LocalFolder.Path, "crash-1607.txt"), "=== " + this.GetType().FullName + " ===\r\n" + __ex.ToString() + "\r\n\r\n"); } catch { } throw; }')
+              $upd = [regex]::Replace($raw, '(?m)^([ \t]*)(?:this\.)?InitializeComponent\(\);[ \t]*\r?$', '$1try { this.InitializeComponent(); } catch (global::System.Exception __ex) { try { global::System.IO.File.AppendAllText(global::System.IO.Path.Combine(global::Windows.Storage.ApplicationData.Current.LocalFolder.Path, "crash-1607.txt"), "=== " + this.GetType().FullName + " ===\r\n" + __ex.ToString() + "\r\n\r\n"); } catch { } throw; }')
               if ($upd -ne $raw) {
+                $wrapCount++
                 Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
               }
             }
+            "Wrapped InitializeComponent() files: $wrapCount" | Tee-Object -Append out\env-info.txt
           }
 
           $winuiStub = @'
@@ -489,7 +512,7 @@ jobs:
           "CERT_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "Generated Cert Thumbprint: $($cert.Thumbprint)" | Tee-Object -Append out\env-info.txt
 
-      - name: Restore NuGet packages, inject WinUI 2.1 PackageDependency, and resolve Numerics paths
+      - name: Restore NuGet packages, inject WinUI 2.1 + CoreRuntime PackageDependencies, and resolve Numerics paths
         shell: pwsh
         run: |
           $solDir = (Resolve-Path "src").Path + "\"
@@ -504,6 +527,12 @@ jobs:
 
           $nugetRoot = Join-Path $env:USERPROFILE ".nuget\packages"
           if ($env:NUGET_PACKAGES) { $nugetRoot = $env:NUGET_PACKAGES }
+
+          $appManifestPath = (Resolve-Path "src\Khoilegram\Package.appxmanifest").Path
+          [xml]$appManifest = Get-Content $appManifestPath -Raw
+          $mNs = $appManifest.DocumentElement.NamespaceURI
+          $deps = $appManifest.SelectSingleNode("//*[local-name()='Dependencies']")
+          $manifestChanged = $false
 
           $platPattern = if ("${{ inputs.platform }}" -eq "ARM") { '\\arm\\' } else { '\\x64\\' }
           $winuiAppx = Get-ChildItem (Join-Path $nugetRoot "microsoft.ui.xaml\2.1.190606001") -Recurse -Filter "*.appx" -ErrorAction SilentlyContinue |
@@ -524,10 +553,6 @@ jobs:
             $wVer = $wManifest.Package.Identity.Version
             $wPub = $wManifest.Package.Identity.Publisher
 
-            $appManifestPath = (Resolve-Path "src\Khoilegram\Package.appxmanifest").Path
-            [xml]$appManifest = Get-Content $appManifestPath -Raw
-            $mNs = $appManifest.DocumentElement.NamespaceURI
-            $deps = $appManifest.SelectSingleNode("//*[local-name()='Dependencies']")
             $existing = $deps.SelectSingleNode("*[local-name()='PackageDependency' and @Name='$wName']")
             if (-not $existing) {
               $pd = $appManifest.CreateElement("PackageDependency", $mNs)
@@ -535,10 +560,28 @@ jobs:
               $pd.SetAttribute("MinVersion", $wVer)
               $pd.SetAttribute("Publisher", $wPub)
               [void]$deps.AppendChild($pd)
-              $appManifest.Save($appManifestPath)
+              $manifestChanged = $true
               "Injected PackageDependency: $wName $wVer ($wPub)" | Tee-Object -Append out\env-info.txt
             }
             "WINUI_APPX=$($winuiAppx.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+
+          # For fast_dev_build (Managed / CoreCLR), explicitly bind Microsoft.NET.CoreRuntime.1.1
+          if ("${{ inputs.fast_dev_build }}" -eq "true") {
+            $existingCr = $deps.SelectSingleNode("*[local-name()='PackageDependency' and @Name='Microsoft.NET.CoreRuntime.1.1']")
+            if (-not $existingCr) {
+              $cr = $appManifest.CreateElement("PackageDependency", $mNs)
+              $cr.SetAttribute("Name", "Microsoft.NET.CoreRuntime.1.1")
+              $cr.SetAttribute("MinVersion", "1.1.0.0")
+              $cr.SetAttribute("Publisher", "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US")
+              [void]$deps.AppendChild($cr)
+              $manifestChanged = $true
+              "Injected PackageDependency: Microsoft.NET.CoreRuntime.1.1 1.1.0.0" | Tee-Object -Append out\env-info.txt
+            }
+          }
+
+          if ($manifestChanged) {
+            $appManifest.Save($appManifestPath)
           }
 
           $refRoot = Join-Path $nugetRoot "microsoft.netcore.universalwindowsplatform\6.2.10\ref\uap10.0.15138"
