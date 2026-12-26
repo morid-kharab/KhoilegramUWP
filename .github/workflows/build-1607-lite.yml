@@ -125,7 +125,7 @@ jobs:
           }
           "TDLIB_ROOT=$stagedDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Patch projects, Conditional XAML, x:DeferLoadStrategy, 15063 APIs, WinUI 2.1, and strip bloat
+      - name: Patch projects, Conditional XAML, Compat1607Resources, 15063+ APIs, WinUI 2.1, and strip bloat
         shell: pwsh
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
@@ -137,14 +137,6 @@ jobs:
           $strip = "${{ inputs.strip_bloat }}" -eq "true"
           $crashLog = "${{ inputs.enable_crash_log }}" -eq "true"
           $allowBootTest = "${{ inputs.allow_boot_test_without_api_keys }}" -eq "true"
-
-          # Dump SignIn/Intro XAML for follow-up diagnosis if needed
-          $inspect = New-Object System.Text.StringBuilder
-          Get-ChildItem "src\Khoilegram\Views" -Recurse -File | Where-Object { $_.Name -match '^(SignInPage|IntroPage)\.xaml$' } | ForEach-Object {
-            [void]$inspect.AppendLine("=== $($_.FullName) ===")
-            [void]$inspect.AppendLine((Get-Content $_.FullName -Raw))
-          }
-          Set-Content "out\signin-inspect.txt" $inspect.ToString() -Encoding UTF8
 
           # Write Constants.Secret.cs if GitHub Secrets are configured
           if ($env:TG_API_ID -and $env:TG_API_HASH) {
@@ -206,8 +198,12 @@ jobs:
             $xml.Save($_.FullName)
           }
 
-          # Transform all XAML files for 14393: resolve Conditional XAML (contract >= 4) and convert x:Load="False" -> x:DeferLoadStrategy="Lazy"
+          # Transform all XAML files for 14393: Conditional XAML, x:Load -> x:DeferLoadStrategy, and strip post-14393 attributes
           $script:lazyCount = 0
+          $script:attrStripCount = 0
+          $audit = New-Object System.Text.StringBuilder
+          $defaultStyleRefs = New-Object System.Collections.Generic.HashSet[string]
+
           Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml" | ForEach-Object {
             $raw = Get-Content $_.FullName -Raw
             $upd = $raw
@@ -243,21 +239,197 @@ jobs:
             })
             $upd = [regex]::Replace($upd, '(?i)\s+x:Load="[^"]*"', '')
 
+            # Strip 15063+ attributes globally
+            foreach ($attr in @('XYFocusKeyboardNavigation', 'HighContrastAdjustment', 'SelectionHighlightColorWhenNotFocused')) {
+              if ($upd -match "\b$attr=") {
+                $script:attrStripCount++
+                $upd = [regex]::Replace($upd, "\s+$attr=`"[^`"]*`"", '')
+              }
+            }
+
+            # Strip 16299+ StackPanel.Spacing and Grid.RowSpacing/ColumnSpacing
+            $upd = [regex]::Replace($upd, '<StackPanel\b[^>]*>', {
+              param($m)
+              if ($m.Value -match '\bSpacing=') {
+                $script:attrStripCount++
+                return [regex]::Replace($m.Value, '\s+Spacing="[^"]*"', '')
+              }
+              return $m.Value
+            })
+            $upd = [regex]::Replace($upd, '<Grid\b[^>]*>', {
+              param($m)
+              $v = $m.Value
+              if ($v -match '\b(?:Row|Column)Spacing=') {
+                $script:attrStripCount++
+                $v = [regex]::Replace($v, '\s+(?:Row|Column)Spacing="[^"]*"', '')
+              }
+              return $v
+            })
+
+            # Strip 17763+ Control.CornerRadius on built-in UWP controls (keeps Border/Grid/StackPanel CornerRadius intact)
+            $upd = [regex]::Replace($upd, '<(?:Button|ToggleButton|RepeatButton|HyperlinkButton|TextBox|PasswordBox|RichEditBox|AutoSuggestBox|ComboBox|CheckBox|RadioButton|ContentDialog|FlyoutPresenter|MenuFlyoutPresenter|ToolTip)\b[^>]*>', {
+              param($m)
+              if ($m.Value -match '\bCornerRadius=') {
+                $script:attrStripCount++
+                return [regex]::Replace($m.Value, '\s+CornerRadius="[^"]*"', '')
+              }
+              return $m.Value
+            })
+
+            # Replace 1709+ Acrylic system brush keys with 14393 solid brushes across all XAML
+            $upd = $upd `
+              -replace 'SystemControlChromeMediumLowAcrylicElementMediumBrush', 'SystemControlBackgroundChromeMediumLowBrush' `
+              -replace 'SystemControlAccentAcrylicElementAccentMediumHighBrush', 'SystemControlBackgroundAccentBrush' `
+              -replace 'SystemControlChromeMediumAcrylicElementMediumBrush', 'SystemControlBackgroundChromeMediumBrush'
+
+            # Collect all Default*Style references for audit
+            foreach ($rm in [regex]::Matches($upd, '\{(StaticResource|ThemeResource)\s+(Default[A-Za-z0-9]+Style|AccentButtonStyle)\}')) {
+              [void]$defaultStyleRefs.Add($rm.Groups[2].Value)
+            }
+
             if ($upd -ne $raw) {
               Set-Content $_.FullName $upd -Encoding UTF8 -NoNewline
             }
           }
           "Converted x:Load='False' to x:DeferLoadStrategy='Lazy': $script:lazyCount" | Tee-Object -Append out\env-info.txt
+          "Stripped post-14393 XAML attributes: $script:attrStripCount" | Tee-Object -Append out\env-info.txt
 
-          # Replace 1709-only Acrylic system brush keys in App.xaml with 14393 solid equivalents
+          [void]$audit.AppendLine("=== Referenced Default*Style / AccentButtonStyle keys ===")
+          foreach ($k in ($defaultStyleRefs | Sort-Object)) { [void]$audit.AppendLine($k) }
+
+          # Audit Themes\Generic.xaml styles referencing Default*Style; guard subclasses without their own Template
+          $genXaml = "src\Khoilegram\Themes\Generic.xaml"
+          if (Test-Path $genXaml) {
+            $genRaw = Get-Content $genXaml -Raw
+            [void]$audit.AppendLine("`r`n=== Generic.xaml BasedOn Default*Style ===")
+            foreach ($sm in [regex]::Matches($genRaw, '(?s)<Style\b[^>]*BasedOn="\{StaticResource\s+Default([A-Za-z0-9]+)Style\}"[^>]*>.*?</Style>')) {
+              $block = $sm.Value
+              $baseCtrl = $sm.Groups[1].Value
+              $hasTemplate = $block -match 'Property="Template"'
+              $ttMatch = [regex]::Match($block, 'TargetType="([^"]+)"')
+              $tt = if ($ttMatch.Success) { $ttMatch.Groups[1].Value } else { "(unknown)" }
+              [void]$audit.AppendLine("TargetType=$tt | BasedOn=Default${baseCtrl}Style | HasTemplate=$hasTemplate")
+              if (-not $hasTemplate -and $tt -match ':([A-Za-z0-9_]+)$') {
+                $subName = $Matches[1]
+                Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.cs" | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' } | ForEach-Object {
+                  $csRaw = Get-Content $_.FullName -Raw
+                  if ($csRaw -match "DefaultStyleKey\s*=\s*typeof\(\s*$subName\s*\)") {
+                    $csUpd = $csRaw -replace "DefaultStyleKey\s*=\s*typeof\(\s*$subName\s*\)", "DefaultStyleKey = typeof($baseCtrl)"
+                    Set-Content $_.FullName $csUpd -Encoding UTF8 -NoNewline
+                    [void]$audit.AppendLine("  -> Patched DefaultStyleKey in $($_.Name): $subName -> $baseCtrl")
+                  }
+                }
+              }
+            }
+          }
+          Set-Content "out\xaml-audit.txt" $audit.ToString() -Encoding UTF8
+
+          # Create Themes\Compat1607Resources.xaml (merged BEFORE XamlControlsResources so WinUI 2.1 & app styles override cleanly)
+          $compatXaml = @'
+          <ResourceDictionary
+              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+              <ResourceDictionary.ThemeDictionaries>
+                  <ResourceDictionary x:Key="Default">
+                      <StaticResource x:Key="SystemControlChromeMediumLowAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlAccentAcrylicElementAccentMediumHighBrush" ResourceKey="SystemControlBackgroundAccentBrush" />
+                      <StaticResource x:Key="SystemControlChromeMediumAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlAcrylicElementBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlAcrylicWindowBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeHighAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeLowAcrylicWindowBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlChromeMediumAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeMediumLowAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlAltHighAcrylicWindowBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlBaseLowAcrylicWindowBrush" ResourceKey="SystemControlBackgroundBaseLowBrush" />
+                  </ResourceDictionary>
+                  <ResourceDictionary x:Key="Light">
+                      <StaticResource x:Key="SystemControlChromeMediumLowAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlAccentAcrylicElementAccentMediumHighBrush" ResourceKey="SystemControlBackgroundAccentBrush" />
+                      <StaticResource x:Key="SystemControlChromeMediumAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlAcrylicElementBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlAcrylicWindowBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeHighAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeLowAcrylicWindowBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlChromeMediumAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumBrush" />
+                      <StaticResource x:Key="SystemControlChromeMediumLowAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundChromeMediumLowBrush" />
+                      <StaticResource x:Key="SystemControlAltHighAcrylicWindowBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlBaseLowAcrylicWindowBrush" ResourceKey="SystemControlBackgroundBaseLowBrush" />
+                  </ResourceDictionary>
+                  <ResourceDictionary x:Key="HighContrast">
+                      <StaticResource x:Key="SystemControlChromeMediumLowAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlAccentAcrylicElementAccentMediumHighBrush" ResourceKey="SystemControlBackgroundAccentBrush" />
+                      <StaticResource x:Key="SystemControlChromeMediumAcrylicElementMediumBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlAcrylicElementBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlAcrylicWindowBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlChromeHighAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlChromeLowAcrylicWindowBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlChromeMediumAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlChromeMediumLowAcrylicWindowMediumBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlAltHighAcrylicWindowBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                      <StaticResource x:Key="SystemControlBaseLowAcrylicWindowBrush" ResourceKey="SystemControlBackgroundAltHighBrush" />
+                  </ResourceDictionary>
+              </ResourceDictionary.ThemeDictionaries>
+
+              <CornerRadius x:Key="ControlCornerRadius">2</CornerRadius>
+              <CornerRadius x:Key="OverlayCornerRadius">4</CornerRadius>
+
+              <Style x:Key="AccentButtonStyle" TargetType="Button">
+                  <Setter Property="Background" Value="{ThemeResource SystemControlBackgroundAccentBrush}" />
+                  <Setter Property="Foreground" Value="White" />
+                  <Setter Property="BorderBrush" Value="{ThemeResource SystemControlBackgroundAccentBrush}" />
+              </Style>
+
+              <Style x:Key="DefaultTextBoxStyle" TargetType="TextBox" />
+              <Style x:Key="DefaultPasswordBoxStyle" TargetType="PasswordBox" />
+              <Style x:Key="DefaultRichEditBoxStyle" TargetType="RichEditBox" />
+              <Style x:Key="DefaultAutoSuggestBoxStyle" TargetType="AutoSuggestBox" />
+              <Style x:Key="DefaultButtonStyle" TargetType="Button" />
+              <Style x:Key="DefaultToggleButtonStyle" TargetType="ToggleButton" />
+              <Style x:Key="DefaultRepeatButtonStyle" TargetType="RepeatButton" />
+              <Style x:Key="DefaultHyperlinkButtonStyle" TargetType="HyperlinkButton" />
+              <Style x:Key="DefaultCheckBoxStyle" TargetType="CheckBox" />
+              <Style x:Key="DefaultRadioButtonStyle" TargetType="RadioButton" />
+              <Style x:Key="DefaultComboBoxStyle" TargetType="ComboBox" />
+              <Style x:Key="DefaultComboBoxItemStyle" TargetType="ComboBoxItem" />
+              <Style x:Key="DefaultToggleSwitchStyle" TargetType="ToggleSwitch" />
+              <Style x:Key="DefaultSliderStyle" TargetType="Slider" />
+              <Style x:Key="DefaultScrollViewerStyle" TargetType="ScrollViewer" />
+              <Style x:Key="DefaultScrollBarStyle" TargetType="ScrollBar" />
+              <Style x:Key="DefaultContentDialogStyle" TargetType="ContentDialog" />
+              <Style x:Key="DefaultFlyoutPresenterStyle" TargetType="FlyoutPresenter" />
+              <Style x:Key="DefaultMenuFlyoutPresenterStyle" TargetType="MenuFlyoutPresenter" />
+              <Style x:Key="DefaultMenuFlyoutItemStyle" TargetType="MenuFlyoutItem" />
+              <Style x:Key="DefaultToggleMenuFlyoutItemStyle" TargetType="ToggleMenuFlyoutItem" />
+              <Style x:Key="DefaultToolTipStyle" TargetType="ToolTip" />
+              <Style x:Key="DefaultAppBarButtonStyle" TargetType="AppBarButton" />
+              <Style x:Key="DefaultAppBarToggleButtonStyle" TargetType="AppBarToggleButton" />
+              <Style x:Key="DefaultCommandBarStyle" TargetType="CommandBar" />
+              <Style x:Key="DefaultDatePickerStyle" TargetType="DatePicker" />
+              <Style x:Key="DefaultTimePickerStyle" TargetType="TimePicker" />
+              <Style x:Key="DefaultCalendarDatePickerStyle" TargetType="CalendarDatePicker" />
+              <Style x:Key="DefaultCalendarViewStyle" TargetType="CalendarView" />
+              <Style x:Key="DefaultPivotStyle" TargetType="Pivot" />
+              <Style x:Key="DefaultPivotItemStyle" TargetType="PivotItem" />
+              <Style x:Key="DefaultFlipViewStyle" TargetType="FlipView" />
+              <Style x:Key="DefaultListViewStyle" TargetType="ListView" />
+              <Style x:Key="DefaultGridViewStyle" TargetType="GridView" />
+              <Style x:Key="DefaultGridViewItemStyle" TargetType="GridViewItem" />
+              <Style x:Key="DefaultProgressBarStyle" TargetType="ProgressBar" />
+              <Style x:Key="DefaultProgressRingStyle" TargetType="ProgressRing" />
+          </ResourceDictionary>
+          '@
+          Set-Content "src\Khoilegram\Themes\Compat1607Resources.xaml" $compatXaml -Encoding UTF8
+
+          # Merge Compat1607Resources.xaml first in App.xaml
           $appXaml = "src\Khoilegram\App.xaml"
           if (Test-Path $appXaml) {
             $raw = Get-Content $appXaml -Raw
-            $upd = $raw `
-              -replace 'SystemControlChromeMediumLowAcrylicElementMediumBrush', 'SystemControlBackgroundChromeMediumLowBrush' `
-              -replace 'SystemControlAccentAcrylicElementAccentMediumHighBrush', 'SystemControlBackgroundAccentBrush' `
-              -replace 'SystemControlChromeMediumAcrylicElementMediumBrush', 'SystemControlBackgroundChromeMediumBrush'
-            Set-Content $appXaml $upd -Encoding UTF8 -NoNewline
+            if ($raw -notmatch 'Compat1607Resources\.xaml') {
+              $upd = $raw -replace '(<ResourceDictionary\.MergedDictionaries>)', "`$1`r`n                <ResourceDictionary Source=`"ms-appx:///Themes/Compat1607Resources.xaml`"/>"
+              Set-Content $appXaml $upd -Encoding UTF8 -NoNewline
+            }
           }
 
           # Null-guard DropShadowEx in RootPage.xaml.cs
@@ -266,14 +438,6 @@ jobs:
             $raw = Get-Content $rootCs -Raw
             $upd = $raw -replace 'shadow\.Size = args\.NewSize\.ToVector2\(\);', 'if (shadow != null) { shadow.Size = args.NewSize.ToVector2(); }'
             Set-Content $rootCs $upd -Encoding UTF8 -NoNewline
-          }
-
-          # Strip 15063-only XYFocusKeyboardNavigation attribute from Generic.xaml
-          $genXaml = "src\Khoilegram\Themes\Generic.xaml"
-          if (Test-Path $genXaml) {
-            $raw = Get-Content $genXaml -Raw
-            $upd = $raw -replace '\s*XYFocusKeyboardNavigation="[^"]*"', ''
-            Set-Content $genXaml $upd -Encoding UTF8 -NoNewline
           }
 
           # Swap WinUI 2.4-only muxc:ProgressRing to built-in UWP ProgressRing
@@ -437,7 +601,7 @@ jobs:
             }
           }
 
-          # Update Khoilegram.csproj: clear hardcoded thumbprint, WinUI -> 2.1.190606001, add compat stub, strip Tasks/AppCenter
+          # Update Khoilegram.csproj: clear thumbprint, WinUI -> 2.1.190606001, add Compat1607Resources.xaml + compat stub, strip Tasks/AppCenter
           $csprojPath = "src\Khoilegram\Khoilegram.csproj"
           [xml]$csproj = Get-Content $csprojPath -Raw
           $ns = New-Object System.Xml.XmlNamespaceManager($csproj.NameTable)
@@ -458,6 +622,19 @@ jobs:
             $verNode = $winuiRef.SelectSingleNode("msb:Version", $ns)
             if ($verNode) { $verNode.InnerText = "2.1.190606001" }
             elseif ($winuiRef.HasAttribute("Version")) { $winuiRef.SetAttribute("Version", "2.1.190606001") }
+          }
+
+          $pageGroup = $csproj.SelectSingleNode("//msb:ItemGroup[msb:Page]", $ns)
+          if ($pageGroup) {
+            $pEl = $csproj.CreateElement("Page", $csproj.DocumentElement.NamespaceURI)
+            $pEl.SetAttribute("Include", "Themes\Compat1607Resources.xaml")
+            $stEl = $csproj.CreateElement("SubType", $csproj.DocumentElement.NamespaceURI)
+            $stEl.InnerText = "Designer"
+            $genEl = $csproj.CreateElement("Generator", $csproj.DocumentElement.NamespaceURI)
+            $genEl.InnerText = "MSBuild:Compile"
+            [void]$pEl.AppendChild($stEl)
+            [void]$pEl.AppendChild($genEl)
+            [void]$pageGroup.AppendChild($pEl)
           }
 
           $compileGroup = $csproj.SelectSingleNode("//msb:ItemGroup[msb:Compile]", $ns)
