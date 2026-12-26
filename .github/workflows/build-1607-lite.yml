@@ -157,11 +157,13 @@ jobs:
           if (Test-Path $genXaml) {
             $genRaw = Get-Content $genXaml -Raw
             $genUpd = [regex]::Replace($genRaw, '(?m)^[ \t]*<Style\s+TargetType="local:(?:PhoneTextBox|ColorTextBox|PrefixTextBox|FormattedTextBox)"[^>]*/>\r?\n?', '')
-            # Hide the 15063-only CloseButton by default in ContentPopup's ControlTemplate
-            $genUpd = [regex]::Replace($genUpd, '<Button\s+x:Name="CloseButton"(?![^>]*\bVisibility=)', '<Button x:Name="CloseButton" Visibility="Collapsed"')
+            # Remove 15063+ ContentPopup ControlTemplate so ContentPopup uses native 14393 ContentDialog template (with working buttons)
+            $beforeCp = $genUpd
+            $genUpd = [regex]::Replace($genUpd, '(?s)[ \t]*<Style\s+TargetType="local:ContentPopup">.*?</Style>\r?\n?', '')
+            $cpRemoved = ($genUpd -ne $beforeCp)
             if ($genUpd -ne $genRaw) {
               Set-Content $genXaml $genUpd -Encoding UTF8 -NoNewline
-              [void]$report.AppendLine("Patched Generic.xaml: removed empty Default*BoxStyle overrides + collapsed CloseButton by default")
+              [void]$report.AppendLine("Patched Generic.xaml: removed empty Default*BoxStyle overrides; removed 15063 ContentPopup template=$cpRemoved")
             }
           }
 
@@ -201,7 +203,6 @@ jobs:
             })
             $upd = [regex]::Replace($upd, '(?i)\s+x:Load="[^"]*"', '')
 
-            # Strip 15063+ IContentDialog2 TemplateBindings & attributes (fixes native fail-fast on ContentPopup.ShowAsync)
             $beforeDlg = $script:dialogTplStripCount
             $upd = [regex]::Replace($upd, '\s+(?:Style|Content)="\{TemplateBinding\s+(?:PrimaryButtonStyle|SecondaryButtonStyle|CloseButtonStyle|CloseButtonText)\}"', {
               param($m)
@@ -753,7 +754,116 @@ jobs:
             Set-Content $pbCs $upd -Encoding UTF8 -NoNewline
           }
 
-          # Helper: strip named properties from "new <typePattern> { ... }" object initializers safely
+          # Replace 14393-hostile Composition Visual.Offset animations on ChatsList in MainPage.xaml.cs
+          # (prevents visual/hit-test Y desync where tapping chat N opens chat N+1)
+          $mainCs = "src\Khoilegram\Views\MainPage.xaml.cs"
+          $mainOffsetFixes = 0
+          if (Test-Path $mainCs) {
+            $mRaw = Get-Content $mainCs -Raw
+            $mUpd = $mRaw
+
+            $topTabsRepl = @'
+          private void ShowHideTopTabs(bool show)
+                  {
+                      if (show)
+                      {
+                          _tabsTopCollapsed = false;
+                          if (Window.Current.Content is RootPage root)
+                          {
+                              root.SetTopPadding(new Thickness());
+                          }
+                          if (ChatTabs == null)
+                          {
+                              FindName(nameof(ChatTabs));
+                          }
+                          if (ChatTabs != null)
+                          {
+                              ChatTabs.Visibility = Visibility.Visible;
+                          }
+                      }
+                      else
+                      {
+                          _tabsTopCollapsed = true;
+                          if (ChatTabs != null)
+                          {
+                              ChatTabs.Visibility = Visibility.Collapsed;
+                          }
+                      }
+                      ChatsList.Margin = new Thickness();
+                  }
+
+                  
+          '@
+            $mNext = [regex]::Replace($mUpd, '(?s)private void ShowHideTopTabs\(bool show\).*?(?=private void ShowHideLeftTabs\(bool show\))', $topTabsRepl)
+            if ($mNext -ne $mUpd) { $mainOffsetFixes++; $mUpd = $mNext }
+
+            $leftTabsRepl = @'
+          private void ShowHideLeftTabs(bool show)
+                  {
+                      if (show)
+                      {
+                          _tabsLeftCollapsed = false;
+                          if (ChatTabsLeft == null)
+                          {
+                              FindName(nameof(ChatTabsLeft));
+                          }
+                          UpdateLeftTabsScale(true);
+                          if (ChatTabsLeft != null)
+                          {
+                              ChatTabsLeft.Visibility = Visibility.Visible;
+                          }
+                      }
+                      else
+                      {
+                          _tabsLeftCollapsed = true;
+                          UpdateLeftTabsScale(false);
+                          if (ChatTabsLeft != null)
+                          {
+                              ChatTabsLeft.Visibility = Visibility.Collapsed;
+                          }
+                      }
+                      ChatsList.Margin = new Thickness();
+                  }
+
+                  
+          '@
+            $mNext = [regex]::Replace($mUpd, '(?s)private void ShowHideLeftTabs\(bool show\).*?(?=private void UpdateLeftTabsScale\(bool show\))', $leftTabsRepl)
+            if ($mNext -ne $mUpd) { $mainOffsetFixes++; $mUpd = $mNext }
+
+            $toggleArchRepl = @'
+          private void ToggleArchive()
+                  {
+                      ViewModel.ToggleArchiveCommand.Execute();
+                      var show = !((TLViewModelBase)ViewModel).Settings.CollapseArchivedChats;
+                      ArchivedChatsPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                      ArchivedChatsCompactPanel.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+                      ChatsList.Margin = new Thickness();
+                  }
+
+                  
+          '@
+            $mNext = [regex]::Replace($mUpd, '(?s)private async void ToggleArchive\(\).*?(?=private bool _archiveCollapsed;)', $toggleArchRepl)
+            if ($mNext -ne $mUpd) { $mainOffsetFixes++; $mUpd = $mNext }
+
+            $showArchRepl = @'
+          private void ShowHideArchive(bool show)
+                  {
+                      _archiveCollapsed = !show;
+                      ArchivedChatsPresenter.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+                      ChatsList.Margin = new Thickness();
+                  }
+
+                  
+          '@
+            $mNext = [regex]::Replace($mUpd, '(?s)private async void ShowHideArchive\(bool show\).*?(?=private void BackButton_Click\(object sender, RoutedEventArgs e\))', $showArchRepl)
+            if ($mNext -ne $mUpd) { $mainOffsetFixes++; $mUpd = $mNext }
+
+            if ($mUpd -ne $mRaw) {
+              Set-Content $mainCs $mUpd -Encoding UTF8 -NoNewline
+            }
+          }
+          "Patched MainPage.xaml.cs ChatsList Offset animations: $mainOffsetFixes/4" | Tee-Object -Append out\env-info.txt
+
           function Strip-InitializerProps([string]$code, [string]$typePattern, [string]$propPattern) {
             $rx = [regex]"new\s+(?:Windows\.UI\.Xaml\.Controls\.)?(?:$typePattern)\s*\{"
             $pos = 0
@@ -816,7 +926,6 @@ jobs:
             return $code
           }
 
-          # Collect all XAML-named MenuFlyoutItem / ToggleMenuFlyoutItem / MenuFlyoutSubItem fields
           $xamlMenuNames = @{}
           Get-ChildItem "src\Khoilegram" -Recurse -Filter "*.xaml" | ForEach-Object {
             $xRaw = Get-Content $_.FullName -Raw
@@ -845,7 +954,8 @@ jobs:
               @('PhoneTextBox', 'TextBox'),
               @('ColorTextBox', 'TextBox'),
               @('PrefixTextBox', 'TextBox'),
-              @('FormattedTextBox', 'RichEditBox')
+              @('FormattedTextBox', 'RichEditBox'),
+              @('ContentPopup', 'ContentDialog')
             )) {
               $sub = $pair[0]; $base = $pair[1]
               if ($upd -match "DefaultStyleKey\s*=\s*typeof\(\s*$sub\s*\)") {
@@ -866,7 +976,6 @@ jobs:
               $upd = [regex]::Replace($upd, '(?:Windows\.UI\.Xaml\.Hosting\.)?ElementCompositionPreview\.(SetImplicitShowAnimation|SetImplicitHideAnimation|SetIsTranslationEnabled)\s*\(', 'Khoilegram.Compat1607.$1(')
             }
 
-            # Patch ALL MenuFlyoutItem / ToggleMenuFlyoutItem / MenuFlyoutSubItem 15063+ Icon & KeyboardAcceleratorTextOverride usages
             $hasXamlMenu = $xamlMenuNames.ContainsKey($fileObj.Name)
             if ($hasXamlMenu -or $upd -match '(?:Toggle)?MenuFlyout(?:Sub)?Item|KeyboardAcceleratorTextOverride') {
               $beforeM = $upd
@@ -879,15 +988,16 @@ jobs:
               foreach ($vm in [regex]::Matches($upd, '\bvar\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:new\s+(?:Windows\.UI\.Xaml\.Controls\.)?(?:Toggle)?MenuFlyout(?:Sub)?Item\b|[^;\r\n]+\bas\s+(?:Windows\.UI\.Xaml\.Controls\.)?(?:Toggle)?MenuFlyout(?:Sub)?Item\b|\(\s*(?:Windows\.UI\.Xaml\.Controls\.)?(?:Toggle)?MenuFlyout(?:Sub)?Item\s*\))')) {
                 [void]$menuVars.Add($vm.Groups[1].Value)
               }
-              foreach ($vm in [regex]::Matches($upd, '\b(?:Toggle)?MenuFlyout(?:Sub)?Item\s+([A-Za-z_][A-Za-z0-9_]*)\b')) {
+              foreach ($vm in [regex]::Matches($upd, '\b(?:is\s+)?(?:Windows\.UI\.Xaml\.Controls\.)?(?:Toggle)?MenuFlyout(?:Sub)?Item\s+([A-Za-z_][A-Za-z0-9_]*)\b')) {
                 [void]$menuVars.Add($vm.Groups[1].Value)
               }
               foreach ($vn in $menuVars) {
                 $escVn = [regex]::Escape($vn)
                 $upd = [regex]::Replace($upd, "(?m)^([ \t]*)$escVn\.Icon\s*=\s*([^;\r\n]+);", "`$1Khoilegram.Compat1607.SetMenuIcon($vn, `$2);")
+                $upd = [regex]::Replace($upd, "\b$escVn\.Icon\s*!=\s*null\b", "Khoilegram.Compat1607.HasMenuIcon($vn)")
+                $upd = [regex]::Replace($upd, "\b$escVn\.Icon\s*==\s*null\b", "!Khoilegram.Compat1607.HasMenuIcon($vn)")
                 $upd = [regex]::Replace($upd, "(?m)^([ \t]*)$escVn\.KeyboardAcceleratorTextOverride\s*=\s*([^;\r\n]+);", "`$1Khoilegram.Compat1607.SetMenuAccelOverride($vn, `$2);")
               }
-              # Catch inline casts like ((MenuFlyoutItem)x).Icon = ...; or (x as MenuFlyoutItem).Icon = ...;
               $upd = [regex]::Replace($upd, '(?m)^([ \t]*)(\(\s*(?:\(\s*(?:Toggle)?MenuFlyout(?:Sub)?Item\s*\)\s*[^)\r\n]+|[^)\r\n]+\bas\s+(?:Toggle)?MenuFlyout(?:Sub)?Item)\s*\))\.Icon\s*=\s*([^;\r\n]+);', '$1Khoilegram.Compat1607.SetMenuIcon($2, $3);')
 
               if ($upd -ne $beforeM) {
@@ -895,15 +1005,13 @@ jobs:
                 [void]$csAudit.AppendLine("Patched MenuFlyout*.Icon/Accel in C#: $($fileObj.Name)")
               }
 
-              # Audit any remaining .Icon or KeyboardAcceleratorTextOverride in files mentioning MenuFlyout
               foreach ($ln in ($upd -split "\r?\n")) {
-                if ($ln -match '\.Icon\b|KeyboardAcceleratorTextOverride' -and $ln -notmatch 'Compat1607\.SetMenu' -and $ln -notmatch 'AppBarButton|NavigationView|ChatFolder|BitmapIcon|FontIcon') {
+                if ($ln -match '\.Icon\b|KeyboardAcceleratorTextOverride' -and $ln -notmatch 'Compat1607\.(SetMenu|HasMenu)' -and $ln -notmatch 'AppBarButton|NavigationView|ChatFolder|BitmapIcon|FontIcon|topic\.Info\.Icon') {
                   $remainingMenuIconLines.Add("$($fileObj.Name): $($ln.Trim())")
                 }
               }
             }
 
-            # Patch 15063+ IContentDialog2 properties in C# (DefaultButton, CloseButtonText, Primary/Secondary/CloseButtonStyle)
             if ($upd -match 'ContentDialogButton|CloseButtonText|PrimaryButtonStyle|SecondaryButtonStyle|CloseButtonStyle') {
               $beforeD = $upd
               $upd = Strip-InitializerProps $upd 'ContentDialog|ContentPopup|[A-Za-z0-9_]+Popup' 'DefaultButton|PrimaryButtonStyle|SecondaryButtonStyle|CloseButtonStyle'
@@ -954,11 +1062,20 @@ jobs:
           [void]$csAudit.AppendLine("`r`n=== Remaining .Icon / KeyboardAcceleratorTextOverride lines in MenuFlyout files ===")
           foreach ($l in $remainingMenuIconLines) { [void]$csAudit.AppendLine($l) }
 
-          foreach ($inspectName in @("ContentPopup.cs", "ApiInfo.cs", "AttachPickerFlyout.xaml.cs")) {
+          foreach ($inspectName in @("ChatsPage.xaml", "ChatsListView.cs", "ChatsListViewItem.cs")) {
             $f = Get-ChildItem "src\Khoilegram" -Recurse -Filter $inspectName | Select-Object -First 1
             if ($f) {
               [void]$csAudit.AppendLine("`r`n=== $inspectName ===")
               [void]$csAudit.AppendLine((Get-Content $f.FullName -Raw))
+            }
+          }
+          $mainXamlFile = "src\Khoilegram\Views\MainPage.xaml"
+          if (Test-Path $mainXamlFile) {
+            $mx = Get-Content $mainXamlFile -Raw
+            $mm = [regex]::Match($mx, '(?s)<Grid\s+x:Name="DialogsPanel".*?x:Name="ChatsList"[^>]*>.*?</Grid>')
+            if ($mm.Success) {
+              [void]$csAudit.AppendLine("`r`n=== MainPage.xaml (DialogsPanel excerpt) ===")
+              [void]$csAudit.AppendLine($mm.Value)
             }
           }
 
@@ -1043,6 +1160,15 @@ jobs:
                           if (item is Windows.UI.Xaml.Controls.MenuFlyoutItem m) m.Icon = icon;
                           else if (item is Windows.UI.Xaml.Controls.MenuFlyoutSubItem s) s.Icon = icon;
                       } catch { }
+                  }
+
+                  public static bool HasMenuIcon(object item) {
+                      if (!HasMenuFlyoutItemIcon || item == null) return false;
+                      try {
+                          if (item is Windows.UI.Xaml.Controls.MenuFlyoutItem m) return m.Icon != null;
+                          if (item is Windows.UI.Xaml.Controls.MenuFlyoutSubItem s) return s.Icon != null;
+                      } catch { }
+                      return false;
                   }
 
                   public static void SetMenuAccelOverride(object item, string text) {
