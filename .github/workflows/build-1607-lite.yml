@@ -999,10 +999,10 @@ jobs:
               }
             }
 
-            # Patch IMediaPlaybackSession2.IsSupportedPlaybackRateRange (15063+) across all C# files
-            if ($upd -match '\.IsSupportedPlaybackRateRange\s*\(') {
+            # Patch IMediaPlaybackSession2.IsSupportedPlaybackRateRange (15063+) on PlaybackSession only
+            if ($upd -match 'PlaybackSession\??\.IsSupportedPlaybackRateRange\s*\(') {
               $beforeMr = $upd
-              $upd = [regex]::Replace($upd, '([A-Za-z_][A-Za-z0-9_\.]*(?:\?\.[A-Za-z_][A-Za-z0-9_\.]*)*)\??\.IsSupportedPlaybackRateRange\s*\(', 'Khoilegram.Compat1607.IsSupportedPlaybackRateRange($1, ')
+              $upd = [regex]::Replace($upd, '([A-Za-z_][A-Za-z0-9_\.\?]*\bPlaybackSession|\bPlaybackSession)\??\.IsSupportedPlaybackRateRange\s*\(', 'Khoilegram.Compat1607.IsSupportedPlaybackRateRange($1, ')
               if ($upd -ne $beforeMr) {
                 $mediaRateCount++
                 [void]$csAudit.AppendLine("Patched MediaPlaybackSession.IsSupportedPlaybackRateRange in C#: $($fileObj.Name)")
